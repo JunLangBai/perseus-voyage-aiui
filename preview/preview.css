@@ -9,10 +9,9 @@ body {
   display: grid;
   place-items: center;
   box-sizing: border-box;
-  padding: 24px;
+  padding: 20px;
   color: #40ff5e;
   background-color: #030604;
-  background-position: 0 0;
   font-family: sans-serif;
 }
 
@@ -26,25 +25,116 @@ body {
   display: flex;
   justify-content: space-between;
   gap: 20px;
-  color: rgba(64, 255, 94, 0.48);
+  color: rgba(64, 255, 94, 0.58);
   font-family: monospace;
-  font-size: 10px;
-  letter-spacing: 0.08em;
+  font-size: 11px;
+  letter-spacing: 0.06em;
 }
 
 .preview-wrap .app-shell {
-  width: 360px;
-  height: 480px;
-  border: 1px solid rgba(64, 255, 94, 0.24);
+  width: 480px;
+  height: 352px;
+  border: none;
+  outline: 1px solid rgba(64, 255, 94, 0.36);
   border-radius: 6px;
   box-shadow: 0 24px 80px rgba(64, 255, 94, 0.08);
+  user-select: none;
+}
+
+.preview-wrap.portrait .app-shell {
+  width: 360px;
+  height: 480px;
+}
+
+.glasses-sim {
+  width: 480px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  box-sizing: border-box;
+  border: 1px solid rgba(64, 255, 94, 0.24);
+  border-radius: 6px;
+  background-color: rgba(64, 255, 94, 0.04);
+}
+
+.preview-wrap.portrait .glasses-sim {
+  width: 360px;
+}
+
+.sim-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sim-btn {
+  flex: 1;
+  min-width: 72px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid rgba(64, 255, 94, 0.48);
+  border-radius: 4px;
+  background-color: transparent;
+  color: #40ff5e;
+  font-family: monospace;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.sim-btn:hover {
+  background-color: rgba(64, 255, 94, 0.12);
+}
+
+.sim-sliders {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.sim-slider-label {
+  display: grid;
+  grid-template-columns: 62px 1fr 36px;
+  align-items: center;
+  gap: 6px;
+  color: rgba(64, 255, 94, 0.72);
+  font-family: monospace;
+  font-size: 10px;
+}
+
+.sim-slider-label input[type="range"] {
+  width: 100%;
+  accent-color: #40ff5e;
+}
+
+.sim-voice-row {
+  display: grid;
+  grid-template-columns: 1fr 78px 88px;
+  gap: 6px;
+}
+
+.sim-voice-input {
+  height: 28px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 1px solid rgba(64, 255, 94, 0.48);
+  border-radius: 4px;
+  background-color: rgba(64, 255, 94, 0.06);
+  color: #40ff5e;
+  font-family: monospace;
+  font-size: 11px;
+}
+
+.sim-voice-input::placeholder {
+  color: rgba(64, 255, 94, 0.42);
 }
 
 .preview-help {
   margin: 0;
-  color: rgba(64, 255, 94, 0.36);
+  color: rgba(64, 255, 94, 0.48);
   font-family: monospace;
   font-size: 10px;
+  line-height: 15px;
 }
 
 .preview-wrap button {
@@ -59,9 +149,8 @@ body {
   display: none !important;
 }
 
-.preview-wrap .action-button.primary {
-  color: #40ff5e;
-  background-color: rgba(64, 255, 94, 0.12);
+.preview-wrap .star-reticle {
+  pointer-events: none;
 }
 
 .preview-wrap .app-shell .screen {
@@ -76,4 +165,3 @@ body {
 .preview-wrap .app-shell .viewport::-webkit-scrollbar {
   width: 0;
 }
-

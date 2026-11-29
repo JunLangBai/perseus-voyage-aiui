@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   acknowledgeBattleResult,
+  adjustExpeditionInvestment,
   buildShips,
   claimAll,
   colonizePlanet,
   createDefaultState,
+  cycleTtsMode,
   getAvailableShips,
   getBuildCost,
   getClaimWindow,
@@ -31,6 +33,10 @@ import {
   reconcileState,
   returnColony,
   setColonyUpkeepEnabled,
+  setGazeControlEnabled,
+  setSpatialMode,
+  setTtsMode,
+  setVoiceListenEnabled,
   startExpedition,
   startGame,
 } from '../game/engine.js';
@@ -446,4 +452,107 @@ test('undersized fleet produces a crushing defeat', () => {
   assert.equal(arrived.lastBattleResult.won, false);
   assert.equal(arrived.planets['moon-mirror-port'].owner, 'starCore');
 });
+
+test('v2.0 settings defaults, setters, and lossless v1.x save migration work cleanly', () => {
+  const fresh = createDefaultState(START);
+  assert.equal(fresh.settings.spatialMode, 'spatial');
+  assert.equal(fresh.settings.gazeControlEnabled, true);
+  assert.equal(fresh.settings.ttsMode, 'critical');
+  assert.equal(fresh.settings.voiceListenEnabled, true);
+
+  // Legacy v1.x save without v2.0 fields migrates cleanly
+  const legacyRaw = structuredClone(startTide());
+  legacyRaw.settings = { colonyUpkeepEnabled: false, gazeControlEnabled: false };
+  delete legacyRaw.pendingEvents[0].shortBody;
+  delete legacyRaw.pendingEvents[0].ttsText;
+  delete legacyRaw.pendingEvents[0].voice;
+  delete legacyRaw.pendingEvents[0].options[0].voiceKeywords;
+
+  const migrated = normalizeState(legacyRaw, START);
+  assert.equal(migrated.settings.colonyUpkeepEnabled, false);
+  assert.equal(migrated.settings.spatialMode, 'temple');
+  assert.equal(migrated.settings.gazeControlEnabled, false);
+  assert.equal(migrated.settings.ttsMode, 'critical');
+  assert.equal(migrated.settings.voiceListenEnabled, true);
+  assert.ok(migrated.pendingEvents[0].shortBody.length > 0);
+  assert.ok(migrated.pendingEvents[0].ttsText.length > 0);
+  assert.ok(migrated.pendingEvents[0].options[0].voiceKeywords.includes('选一'));
+
+  // Setters keep spatialMode and gazeControlEnabled synced and cycle ttsMode
+  let updated = setSpatialMode(migrated, 'spatial');
+  assert.equal(updated.settings.spatialMode, 'spatial');
+  assert.equal(updated.settings.gazeControlEnabled, true);
+  updated = setGazeControlEnabled(updated, false);
+  assert.equal(updated.settings.spatialMode, 'temple');
+  assert.equal(updated.settings.gazeControlEnabled, false);
+
+  assert.equal(cycleTtsMode('critical'), 'full');
+  assert.equal(cycleTtsMode('full'), 'off');
+  assert.equal(cycleTtsMode('off'), 'critical');
+  updated = setTtsMode(updated, 'full');
+  assert.equal(updated.settings.ttsMode, 'full');
+  updated = setVoiceListenEnabled(updated, false);
+  assert.equal(updated.settings.voiceListenEnabled, false);
+});
+
+test('expedition allows full remaining fleet when max investment is between 1 and 9 ships and rejects 0', () => {
+  const state = startTide();
+  state.resources.ships = 6;
+  assert.equal(getMaxInvestment(state), 6);
+  assert.equal(adjustExpeditionInvestment(0, 10, 6), 6);
+  assert.equal(adjustExpeditionInvestment(6, -10, 6), 0);
+
+  const rejectedZero = startExpedition(state, 'moon-mirror-port', 0, START + 1000);
+  assert.equal(rejectedZero.ok, false);
+  assert.match(rejectedZero.message, /至少投入 1 艘舰船/);
+
+  const launchedSix = startExpedition(state, 'moon-mirror-port', 6, START + 1000);
+  assert.equal(launchedSix.ok, true);
+  assert.equal(launchedSix.expedition.investment, 6);
+  assert.equal(launchedSix.state.resources.energy, state.resources.energy - 6);
+});
+
+test('forced colonization is allowed below recommended ships and can fail with ship damage or rarely succeed', () => {
+  const base = startTide(); // 10 available ships vs 40 required
+  const forcedFail = colonizePlanet(base, 'red-sand-9', START + 1000);
+  assert.equal(forcedFail.ok, true);
+  assert.equal(forcedFail.forced, true);
+  assert.equal(forcedFail.won, false);
+  assert.equal(forcedFail.state.planets['red-sand-9'].owner, 'unowned');
+  assert.ok(forcedFail.lostShips > 0);
+  assert.equal(forcedFail.state.fleet.damaged, forcedFail.lostShips);
+  assert.equal(forcedFail.result.kind, 'colonize');
+  assert.equal(forcedFail.result.cgType, 'colonize-fail');
+
+  // At 30/40 ships (75%), lucky roll succeeds with rough landing (stability 35)
+  const partial = structuredClone(base);
+  partial.resources.ships = 30;
+  const forcedWin = colonizePlanet(partial, 'red-sand-9', START + 2000, { roll: 1 });
+  assert.equal(forcedWin.ok, true);
+  assert.equal(forcedWin.forced, true);
+  assert.equal(forcedWin.won, true);
+  assert.equal(forcedWin.state.planets['red-sand-9'].owner, 'player');
+  assert.equal(forcedWin.state.planets['red-sand-9'].stability, 35);
+  assert.equal(forcedWin.state.resources.ships, 0);
+  assert.equal(forcedWin.result.cgType, 'colonize-success');
+
+  // 0 available ships is rejected
+  const empty = structuredClone(base);
+  empty.resources.ships = 0;
+  const rejected = colonizePlanet(empty, 'red-sand-9', START + 3000);
+  assert.equal(rejected.ok, false);
+});
+
+test('reconcileState and maybeAdvanceTicker avoid cloning when idle', () => {
+  const state = startTide();
+  const idleReconcile = reconcileState(state, START + 1000);
+  assert.equal(idleReconcile.changed, false);
+  assert.equal(idleReconcile.state, state);
+
+  const idleTicker = maybeAdvanceTicker(state, START + 1000);
+  assert.equal(idleTicker.advanced, false);
+  assert.equal(idleTicker.state, state);
+});
+
+
 

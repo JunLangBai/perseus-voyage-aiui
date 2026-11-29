@@ -3,29 +3,62 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>英仙座远航 Demo Preview</title>
-    <link rel="stylesheet" href="../styles/app.css?v=20261122-16" />
-    <link rel="stylesheet" href="./preview.css?v=20261122-16" />
+    <title>英仙座远航 · Rokid AIUI 视线/镜腿双模硬件预览</title>
+    <link rel="stylesheet" href="../styles/app.css?v=20261129-v8" />
+    <link rel="stylesheet" href="./preview.css?v=20261129-v8" />
   </head>
   <body class="preview-body">
     <main class="preview-wrap">
       <div class="preview-label">
-        <span>AIUI STUDIO / 360 x 480 PREVIEW</span>
-        <span>P0 CORE LOOP PROTOTYPE</span>
+        <span>ROKID AIUI / 480 × 352 2.5D HUD</span>
+        <span id="sensor-badge">视线控制模式（准星停留确认）</span>
       </div>
-      <section id="app" class="app-shell" aria-label="英仙座远航游戏预览">
+      <section id="app" class="app-shell" aria-label="英仙座远航眼镜视口预览">
+        <div id="cockpit-bg-layer" class="cockpit-bg-layer">
+          <img class="cockpit-frame-img" src="/assets/hud/cockpit-frame.png" alt="" />
+        </div>
         <header id="telemetry" class="telemetry-row"></header>
-        <section id="resources" class="resource-strip"></section>
+        <nav id="bridge-strip" class="bridge-strip" hidden></nav>
+        <section id="resources" class="resource-strip" hidden></section>
         <section id="viewport" class="viewport"></section>
-        <section id="dof-nav" class="dof-nav" hidden></section>
         <section id="control" class="control-bar"></section>
         <div id="toast" class="toast" hidden></div>
+        <canvas id="gazeCanvas" class="gaze-canvas" width="480" height="352" style="width: 480px; height: 352px;"></canvas>
       </section>
-      <p class="preview-help">
-        3DoF 调试：鼠标移动环视，←/→ 模拟陀螺仪换焦点，N 模拟点头；?flat=1 查看平面镜腿模式。
-      </p>
+      <section id="glasses-sim" class="glasses-sim" aria-label="Rokid 眼镜视线、镜腿与语音模拟">
+        <div class="sim-row">
+          <button type="button" class="sim-btn" data-sim="toggle-mode" id="sim-mode-btn">切换为镜腿操控</button>
+          <button type="button" class="sim-btn" data-sim="recenter">校准准星回正</button>
+          <button type="button" class="sim-btn" data-sim="sim-fallback" id="sim-fallback-btn">模拟传感器失效</button>
+        </div>
+        <div class="sim-sliders">
+          <label class="sim-slider-label">
+            <span>水平 YAW</span>
+            <input type="range" id="sim-yaw" min="-20" max="20" step="1" value="0" />
+            <span id="sim-yaw-val">+0°</span>
+          </label>
+          <label class="sim-slider-label">
+            <span>俯仰 PITCH</span>
+            <input type="range" id="sim-pitch" min="-15" max="15" step="1" value="0" />
+            <span id="sim-pitch-val">+0°</span>
+          </label>
+        </div>
+        <div class="sim-row">
+          <button type="button" class="sim-btn" data-sim="swipe-up">镜腿上滑</button>
+          <button type="button" class="sim-btn" data-sim="swipe-down">镜腿下滑</button>
+          <button type="button" class="sim-btn" data-sim="tap">镜腿单击确认</button>
+          <button type="button" class="sim-btn" data-sim="double-tap">镜腿双击返回</button>
+        </div>
+        <div class="sim-voice-row">
+          <input type="text" id="sim-voice-input" class="sim-voice-input" placeholder="模拟语音口令（如：星图 / 定位月镜 / 建造 / 朗读 / 选一）" />
+          <button type="button" class="sim-btn sim-voice-send" data-sim="voice-send">执行口令</button>
+          <button type="button" class="sim-btn sim-voice-tts" data-sim="cycle-tts" id="sim-tts-btn">TTS: 仅关键</button>
+        </div>
+        <p class="preview-help">
+          双模严格分离：视线模式下在画布上移动指针（或调 YAW/PITCH）控制准星，停留一圈确认全部按钮与页签，无需摇头维持；切至镜腿模式后关闭准星，纯镜腿上下滑与单击即可平滑切换三区舰桥与双页星域。
+        </p>
+      </section>
     </main>
-    <script type="module" src="./app.js?v=20261122-16"></script>
+    <script type="module" src="./app.js?v=20261129-v8"></script>
   </body>
 </html>
-

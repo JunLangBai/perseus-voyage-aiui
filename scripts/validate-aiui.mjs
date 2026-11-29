@@ -17,8 +17,28 @@ const requiredFiles = [
   'pages/index/index.ink',
   'styles/app.css',
   'interaction/gaze.js',
-  'interaction/gyroscope.js',
+  'interaction/bridge-spatial.js',
+  'interaction/starfield.js',
   'interaction/temple.js',
+  'interaction/spatial-controller.js',
+  'interaction/cutscene-renderer.js',
+  'interaction/voice-tts.js',
+  'interaction/voice-commands.js',
+  'ui/gaze-layout.js',
+  'ui/view-model.js',
+  'ui/focus-targets.js',
+  'assets/hud/cockpit-frame.png',
+  'assets/hud/starfield-disc.png',
+  'assets/icons/iso-population.png',
+  'assets/icons/iso-energy.png',
+  'assets/icons/iso-alloy.png',
+  'assets/icons/iso-ships.png',
+  'assets/icons/iso-mail.png',
+  'assets/icons/iso-star.png',
+  'assets/icons/iso-planet-owned.png',
+  'assets/icons/iso-planet-unowned.png',
+  'assets/icons/iso-planet-ring.png',
+  'assets/icons/iso-planet-prism.png',
 ];
 const allowedTags = new Set([
   'page',
@@ -26,6 +46,8 @@ const allowedTags = new Set([
   'text',
   'button',
   'scroll-view',
+  'canvas',
+  'image',
 ]);
 const failures = [];
 
@@ -110,6 +132,16 @@ if (setupMatch) {
     const resolved = path.resolve(path.dirname(inkPath), importPath);
     if (!existsSync(resolved)) fail(`unresolved import: ${importPath}`);
   }
+
+  if (!/import\s+wx\s+from\s+['"]wx['"]/.test(setupMatch[1])) {
+    fail('Page <script setup> must import default wx for createCanvasContext');
+  }
+
+  const onLoadRaw = setupMatch[1].match(/onLoad\(\)\s*\{([\s\S]*?)\n  \},/)?.[1] || '';
+  const onLoadBody = onLoadRaw.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+  if (/enableWorldAwareness\s*\(/.test(onLoadBody)) {
+    fail('onLoad must not call enableWorldAwareness() unconditionally; defer to GazeAimController tier-2 fallback');
+  }
 }
 
 if (pageMatch) {
@@ -146,16 +178,52 @@ const appShellRule = appStyles.match(/\.app-shell\s*\{([\s\S]*?)\}/)?.[1] || '';
 if (/width:\s*480px/.test(appShellRule) || /height:\s*352px/.test(appShellRule)) {
   fail('app-shell must use the device viewport instead of fixed 480x352 dimensions');
 }
+if (/animation(?:-iteration-count)?\s*:[^;]*\binfinite\b/.test(appStyles)) {
+  fail('continuous infinite CSS animations should be avoided on Rokid Glasses');
+}
+if (/\bperspective\s*:|translate3d|rotate3d|rotateX|rotateY/.test(appStyles)) {
+  fail('unsupported 3D CSS / perspective found in styles/app.css');
+}
+if (/\bbox-shadow\s*:/.test(appStyles)) {
+  fail('box-shadow blur found in styles/app.css; avoid expensive shadow fills on Rokid Glasses');
+}
+if (!/\.bridge-track\s*\{[\s\S]*?transition:\s*transform/.test(appStyles)) {
+  fail('bridge-track must define a smooth horizontal transform transition');
+}
+if (!/\.starfield-track\s*\{[\s\S]*?transition:\s*transform/.test(appStyles)) {
+  fail('starfield-track must define a smooth horizontal transform transition');
+}
 if (!/<scroll-view[^>]+class="viewport"/.test(ink)) {
   fail('the main viewport must use scroll-view for smaller device surfaces');
 }
-if (!/onKeyDown\(event\)/.test(setupMatch?.[1] || '') || !/onKeyUp\(event\)/.test(setupMatch?.[1] || '')) {
-  fail('Page must implement onKeyDown and onKeyUp for temple gestures');
+if (!/<canvas[^>]+id="gazeCanvas"/.test(ink)) {
+  fail('Page must render the full-screen gazeCanvas overlay for gaze reticle drawing');
 }
-for (const handler of ['scheduleSingleTap', 'applyTempleIntent']) {
+if (!/onKeyDown\(event\)/.test(setupMatch?.[1] || '') || !/onKeyUp\(event\)/.test(setupMatch?.[1] || '')) {
+  fail('Page must implement onKeyDown and onKeyUp for Rokid temple signals');
+}
+for (const handler of [
+  'scheduleSingleTap',
+  'applyTempleIntent',
+  'toggleControlMode',
+  'selectStarfieldSector',
+  'handleGazeFocusChange',
+  'handleGazeConfirm',
+]) {
   if (!new RegExp(`\\n  ${handler}\\(`).test(setupMatch?.[1] || '')) {
-    fail(`missing temple gesture handler: ${handler}`);
+    fail(`missing handler: ${handler}`);
   }
+}
+
+const templeSource = readFileSync(path.join(root, 'interaction', 'temple.js'), 'utf8');
+for (const forbidden of ['numpadenter', 'escape', 'arrowleft', 'arrowright', 'KeyN']) {
+  if (templeSource.includes(`'${forbidden}'`)) {
+    fail(`desktop keyboard code found in interaction/temple.js: ${forbidden}`);
+  }
+}
+const previewSource = readFileSync(path.join(root, 'preview', 'app.js'), 'utf8');
+if (/addEventListener\(['"]key(?:down|up)['"]/.test(previewSource)) {
+  fail('desktop keyboard listener found in preview/app.js; use Rokid glasses controls only');
 }
 
 if (/\b(?:App|Page|Widget)\s*\(/.test(ink)) {
@@ -164,6 +232,9 @@ if (/\b(?:App|Page|Widget)\s*\(/.test(ink)) {
 if (/"workers"\s*:/.test(readFileSync(path.join(root, 'app.json'), 'utf8'))) {
   fail('legacy "workers" field found; use "agentWorkers"');
 }
+if (!Array.isArray(appConfig?.permissions) || !appConfig.permissions.includes('RECORD_AUDIO')) {
+  fail('app.json must declare RECORD_AUDIO permission for on-demand SpeechRecognition');
+}
 
 function collectJavaScript(directory) {
   return readdirSync(directory)
@@ -171,7 +242,7 @@ function collectJavaScript(directory) {
       if (name.startsWith('.')) return [];
       const absolutePath = path.join(directory, name);
       if (statSync(absolutePath).isDirectory()) {
-        if (['node_modules', '.agents', 'output'].includes(name)) return [];
+        if (['node_modules', '.agents', 'output', 'dist'].includes(name)) return [];
         return collectJavaScript(absolutePath);
       }
       return name.endsWith('.js') || name.endsWith('.mjs')
@@ -180,7 +251,8 @@ function collectJavaScript(directory) {
     });
 }
 
-collectJavaScript(root).forEach((filePath) => {
+const jsModules = collectJavaScript(root);
+jsModules.forEach((filePath) => {
   const relativePath = path.relative(root, filePath).replaceAll('\\', '/');
   checkJavaScript(relativePath);
 });
@@ -190,5 +262,5 @@ if (failures.length > 0) {
   failures.forEach((message) => console.error(`- ${message}`));
   process.exitCode = 1;
 } else {
-  console.log(`AIUI validation passed: ${appConfig.pages.length} Page, ${collectJavaScript(root).length} JS modules checked.`);
+  console.log(`AIUI validation passed: ${appConfig.pages.length} Page, ${jsModules.length} JS modules checked.`);
 }

@@ -1,38 +1,67 @@
+// Rokid Glasses Dual-Mode Hardware Preview
+// Uses the exact same GazeAimController, ui/gaze-layout.js, ui/focus-targets.js, and ui/view-model.js
+// as the AIUI .ink Page. Preserves bridge & starfield track DOM nodes so horizontal slide transitions animate smoothly.
+
 import * as Game from '../game/engine.js';
 import {
-  FACTIONS,
+  formatBattleResultTts,
+  formatExpeditionDepartureTts,
   PLANETS,
-  RESOURCE_LABELS,
-  RESOURCE_SHORT_LABELS,
 } from '../game/content.js';
+import { VoiceTtsController } from '../interaction/voice-tts.js';
+import { parseVoiceCommand, VoiceListenController } from '../interaction/voice-commands.js';
 import {
   clearPendingTap,
+  createTempleInputState,
   DOUBLE_TAP_WINDOW_MS,
+  findDefaultFocusIndex,
   findFocusIndex,
   moveFocusIndex,
   templeIntent,
 } from '../interaction/temple.js';
 import {
-  GAZE_CONFIG,
-  spatialMotionFromAngles,
-} from '../interaction/gaze.js';
-
-const PLANET_BY_ID = Object.fromEntries(PLANETS.map((planet) => [planet.id, planet]));
-const PAGE_LABELS = {
-  1: '殖民地',
-  2: '前哨航路',
-  3: '深空航段',
-  4: '最终要塞',
-};
+  degToRad,
+  isBridgeZone,
+  normalizeBridgeZone,
+} from '../interaction/bridge-spatial.js';
+import {
+  nextRecommendedPlanet,
+  normalizeSectorIndex,
+  planetSectorIndex,
+} from '../interaction/starfield.js';
+import { GazeAimController } from '../interaction/spatial-controller.js';
+import { CutscenePlayer } from '../interaction/cutscene-renderer.js';
+import { buildGazeTargets, normalizeViewport } from '../ui/gaze-layout.js';
+import {
+  buildInvestmentView,
+  buildPageViewModel,
+  buildTravelData,
+  PLANET_BY_ID,
+  resolveControlMode,
+  TTS_MODE_LABELS,
+} from '../ui/view-model.js';
+import { buildFocusTargets } from '../ui/focus-targets.js';
 
 const elements = {
+  wrap: document.querySelector('.preview-wrap'),
+  app: document.querySelector('#app'),
   telemetry: document.querySelector('#telemetry'),
+  bridgeStrip: document.querySelector('#bridge-strip'),
   resources: document.querySelector('#resources'),
   viewport: document.querySelector('#viewport'),
-  dofNav: document.querySelector('#dof-nav'),
   control: document.querySelector('#control'),
   toast: document.querySelector('#toast'),
-  app: document.querySelector('#app'),
+  canvas: document.querySelector('#gazeCanvas'),
+  sim: document.querySelector('#glasses-sim'),
+  sensorBadge: document.querySelector('#sensor-badge'),
+  simModeBtn: document.querySelector('#sim-mode-btn'),
+  simFallbackBtn: document.querySelector('#sim-fallback-btn'),
+  simYaw: document.querySelector('#sim-yaw'),
+  simPitch: document.querySelector('#sim-pitch'),
+  simYawVal: document.querySelector('#sim-yaw-val'),
+  simPitchVal: document.querySelector('#sim-pitch-val'),
+  simVoiceInput: document.querySelector('#sim-voice-input'),
+  simTtsBtn: document.querySelector('#sim-tts-btn'),
 };
 
 class NamespacedStorage {
@@ -57,11 +86,10 @@ class NamespacedStorage {
 function clearDemoStorageFromUrl() {
   const params = new URLSearchParams(window.location.search);
   if (params.get('reset') !== '1') return;
-
   const keys = [];
   for (let index = 0; index < localStorage.length; index += 1) {
     const key = localStorage.key(index);
-    if (key === 'perseus-voyage.save.v1' || key.startsWith('perseus-voyage.preview-fresh.')) {
+    if (key === Game.SAVE_KEY || key.startsWith('perseus-voyage.preview-fresh.')) {
       keys.push(key);
     }
   }
@@ -72,49 +100,158 @@ function clearDemoStorageFromUrl() {
   window.history.replaceState({}, '', nextUrl);
 }
 
-class DemoPreview {
+function escapeHtml(text) {
+  return String(text ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+class GlassesPreview {
   constructor() {
     clearDemoStorageFromUrl();
-    this.storage = new URLSearchParams(window.location.search).has('fresh')
-      ? new NamespacedStorage(localStorage, 'perseus-voyage.preview-fresh.v9.')
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('portrait') === '1' && elements.wrap) {
+      elements.wrap.classList.add('portrait');
+    }
+    this.viewport = normalizeViewport(
+      elements.app?.clientWidth || (params.get('portrait') === '1' ? 360 : 480),
+      elements.app?.clientHeight || (params.get('portrait') === '1' ? 480 : 352),
+    );
+    this.storage = params.has('fresh')
+      ? new NamespacedStorage(localStorage, 'perseus-voyage.preview-fresh.v30.')
       : localStorage;
+
     this.game = Game.loadState(this.storage, Date.now());
-    this.screen = 'boot';
-    this.resumeScreen = 'overview';
+    if (params.get('mode') === 'temple' || params.get('flat') === '1') {
+      this.game = Game.setControlMode(this.game, 'temple');
+    } else if (params.get('mode') === 'gaze') {
+      this.game = Game.setControlMode(this.game, 'gaze');
+    }
+
+    this.ui = {
+      screen: 'boot',
+      transitionClass: 'slide-in-right',
+      canvasWidth: this.viewport.width,
+      canvasHeight: this.viewport.height,
+      selectedPlanetId: '',
+      colonizeTarget: null,
+      expeditionTarget: null,
+      activeEventId: '',
+      activeEvent: null,
+      selectedOptionIndex: -1,
+      investment: 0,
+      battleStageClass: 'stalemate',
+      battleKind: 'battle',
+      battleSignal: 'FLEET CONTACT · 轨道交火中',
+      battleTargetName: '',
+      battleTitle: '',
+      battleSubtitle: '',
+      returnArmed: false,
+      resetArmed: false,
+      travelData: null,
+      selectedResult: null,
+      colonizeCanStart: false,
+      colonizeAvailable: 0,
+      colonizeConfirmLabel: '确认殖民',
+      toastVisible: false,
+      toastText: '',
+      menuStarted: false,
+      starfieldSector: 0,
+      focusedPlanetId: '',
+      voiceListening: false,
+      ttsSpeaking: false,
+      gazeStarting: false,
+      gazeActive: false,
+      gazeFallback: false,
+      gazeFocusId: '',
+      gazeFocusLabel: '',
+    };
+
+    this.resumeScreen = 'bridge-left';
     this.ambientTickerText = '深空中继在线';
-    this.renderedTickerText = '';
-    this.mapPage = 1;
-    this.selectedPlanetId = '';
-    this.activeEventId = '';
-    this.selectedOptionIndex = -1;
-    this.investment = 0;
-    this.result = null;
-    this.returnArmed = false;
-    this.resetArmed = false;
+    this.lastFocusContextKey = '';
+    this.focusIndex = -1;
+    this.focusTargetId = '';
+    this.pendingTapTargetId = '';
+    this.lastActionExecutedAt = 0;
+    this.templeInputState = createTempleInputState();
+    this.singleTapTimer = null;
+    this.singleTapToken = 0;
     this.toastTimer = null;
     this.battleTimer = null;
     this.bootTimer = null;
     this.clockTimer = null;
     this.autosaveTimer = null;
-    this.focusedKey = '';
-    this.focusedIndex = -1;
-    this.focusContext = '';
-    this.spatialMode = new URLSearchParams(window.location.search).get('flat') !== '1';
-    this.spatialOrientationLabel = 'YAW +00° · PITCH +00°';
-    this.singleTapTimer = null;
-    this.singleTapToken = 0;
-    this.templeInputState = {
-      lastTapSignalAt: 0,
-      pendingTapAt: 0,
-      tapDownAt: 0,
-      lastBackSignalAt: 0,
-      lastDirectionGesture: '',
-      lastDirectionAt: 0,
-    };
+    this.mountedKind = '';
+    this.mountedSubKey = '';
+    this.simYawDeg = 0;
+    this.simPitchDeg = 0;
+    this.cutscene = new CutscenePlayer({ frameMs: 48 });
+
+    this.gaze = new GazeAimController({
+      width: this.viewport.width,
+      height: this.viewport.height,
+      createCanvas: () => elements.canvas?.getContext('2d') || null,
+      isInteractive: () => this.ui.screen !== 'boot' && this.ui.screen !== 'battle',
+      getTargets: () => buildGazeTargets(this.ui.screen, this.game, this.ui, this.viewport),
+      onModeChange: (mode) => {
+        this.ui.gazeStarting = mode === 'starting';
+        this.ui.gazeActive = mode === 'active';
+        this.ui.gazeFallback = mode === 'fallback';
+        this.render();
+      },
+      onFocusChange: (targetId, target) => {
+        this.ui.gazeFocusId = targetId || '';
+        this.ui.gazeFocusLabel = target?.label || '';
+        this.render();
+      },
+      onConfirm: (targetId) => {
+        if (!this.isGazeControlActive()) return false;
+        return this.activateTargetById(targetId, { fromGaze: true });
+      },
+      onFallback: (message) => {
+        this.showToast(message);
+      },
+    });
+
+    this.tts = new VoiceTtsController({
+      getMode: () => this.game?.settings?.ttsMode || 'critical',
+      onSpeakingChange: (speaking) => {
+        this.ui.ttsSpeaking = speaking;
+        this.render();
+      },
+    });
+    this.voiceListen = new VoiceListenController({
+      onStateChange: (listening) => {
+        this.ui.voiceListening = listening;
+        this.render();
+      },
+      onTranscript: (transcript) => {
+        if (!this.executeVoiceCommand(transcript)) {
+          this.showToast(`未识别口令：${transcript}`);
+        }
+      },
+      onError: (message) => this.showToast(message),
+    });
+
     this.initialize();
   }
 
+  isGazeControlActive() {
+    return resolveControlMode(this.game) === 'gaze' && !this.ui.gazeFallback;
+  }
+
   initialize() {
+    if (elements.canvas) {
+      elements.canvas.width = this.viewport.width;
+      elements.canvas.height = this.viewport.height;
+      elements.canvas.style.width = `${this.viewport.width}px`;
+      elements.canvas.style.height = `${this.viewport.height}px`;
+    }
+
     const reconciled = Game.reconcileState(this.game, Date.now());
     this.game = reconciled.state;
     if (reconciled.changed) Game.persistState(this.game, this.storage);
@@ -122,38 +259,85 @@ class DemoPreview {
     if (!this.game.started) {
       this.resumeScreen = 'opening';
     } else if (this.game.lastBattleResult) {
-      this.result = this.game.lastBattleResult;
+      this.ui.selectedResult = this.game.lastBattleResult;
       this.resumeScreen = 'result';
     } else if (this.game.fleet.expedition) {
       this.resumeScreen = 'travel';
     } else {
-      this.resumeScreen = 'overview';
+      this.resumeScreen = 'bridge-left';
     }
 
-    elements.app.addEventListener('click', (event) => this.handleClick(event));
-    elements.app.addEventListener('pointermove', (event) => this.updateSpatialFromPointer(event));
-    elements.app.addEventListener('pointerleave', () => this.resetSpatialMotion());
-    elements.viewport.addEventListener('pointermove', (event) => this.focusFromPointer(event));
-    document.addEventListener('keydown', (event) => this.handleSpatialPreviewKey(event));
-    document.addEventListener('keydown', (event) => this.handlePreviewNod(event));
-    document.addEventListener('keydown', (event) => this.handleTempleKey('down', event));
-    document.addEventListener('keyup', (event) => this.handleTempleKey('up', event));
-    window.addEventListener('pagehide', () => {
-      if (this.autosaveTimer) {
-        clearInterval(this.autosaveTimer);
-        this.autosaveTimer = null;
+    elements.app.addEventListener('pointermove', (event) => this.handlePointerMove(event));
+    elements.app.addEventListener('click', (event) => this.handleViewportTap(event));
+    elements.sim.addEventListener('click', (event) => this.handleGlassesSimClick(event));
+    elements.simYaw?.addEventListener('input', () => {
+      this.simYawDeg = Number(elements.simYaw.value) || 0;
+      this.syncSliders();
+      if (this.isGazeControlActive()) {
+        this.gaze.setSimulatedAngles(degToRad(this.simYawDeg), degToRad(this.simPitchDeg));
       }
+    });
+    elements.simPitch?.addEventListener('input', () => {
+      this.simPitchDeg = Number(elements.simPitch.value) || 0;
+      this.syncSliders();
+      if (this.isGazeControlActive()) {
+        this.gaze.setSimulatedAngles(degToRad(this.simYawDeg), degToRad(this.simPitchDeg));
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      this.cutscene.stop();
+      this.gaze.stop();
+      this.stopTimers();
       if (this.game) Game.persistState(this.game, this.storage);
     });
+
+    this.syncSliders();
     this.render();
     this.bootTimer = setTimeout(() => {
-      this.screen = 'menu';
+      this.ui.screen = 'menu';
+      this.ui.transitionClass = 'slide-in-right';
+      this.syncControlModeRuntime();
       this.render();
-    }, 450);
+    }, 350);
     this.clockTimer = setInterval(() => this.tick(), 1000);
     this.autosaveTimer = setInterval(() => {
       if (this.game) Game.persistState(this.game, this.storage);
     }, 60 * 1000);
+  }
+
+  stopTimers() {
+    clearInterval(this.clockTimer);
+    clearInterval(this.autosaveTimer);
+    clearTimeout(this.bootTimer);
+    clearTimeout(this.battleTimer);
+    clearTimeout(this.toastTimer);
+    this.clearSingleTapTimer();
+  }
+
+  syncControlModeRuntime() {
+    const mode = resolveControlMode(this.game);
+    if (mode === 'temple') {
+      this.gaze.stop();
+      this.ui.gazeStarting = false;
+      this.ui.gazeActive = false;
+      this.ui.gazeFallback = false;
+      this.ui.gazeFocusId = '';
+      this.ui.gazeFocusLabel = '';
+      return;
+    }
+    this.ui.gazeFallback = false;
+    this.gaze.setViewport(this.viewport.width, this.viewport.height);
+    if (!this.gaze.active || this.gaze.fallback) {
+      this.gaze.start({ simulated: true });
+    }
+  }
+
+  notifyGazeTransition() {
+    if (this.gaze.active) {
+      this.gaze.requireMove();
+    }
+    this.ui.gazeFocusId = '';
+    this.ui.gazeFocusLabel = '';
   }
 
   tick() {
@@ -163,840 +347,176 @@ class DemoPreview {
     let shouldPersist = reconciled.changed;
 
     if (reconciled.arrived) {
-      this.result = this.game.lastBattleResult;
+      this.ui.selectedResult = this.game.lastBattleResult;
       Game.persistState(this.game, this.storage);
       this.showBattle();
       return;
     }
 
-    if (this.screen !== 'battle' && this.screen !== 'result') {
+    if (this.ui.screen !== 'battle' && this.ui.screen !== 'result') {
       const ticker = Game.maybeAdvanceTicker(this.game, now);
       this.game = ticker.state;
       if (ticker.advanced) {
         shouldPersist = true;
         this.ambientTickerText = this.game.ticker.text;
-        this.renderedTickerText = '';
-        this.renderHeader();
       }
     }
 
-    if (this.autoHarvest(now).ok) {
-      shouldPersist = true;
-      this.render();
-    }
-
+    if (this.autoHarvest(now).ok) shouldPersist = true;
     if (shouldPersist) Game.persistState(this.game, this.storage);
-    this.updateLive();
+    if (this.ui.screen === 'battle' || this.ui.screen === 'boot') return;
+    const needsTickRender = shouldPersist
+      || this.ui.screen === 'travel'
+      || this.ui.screen === 'bridge-left'
+      || (this.ui.screen === 'bridge-center' && Boolean(this.game.fleet?.expedition));
+    if (needsTickRender) {
+      this.render(now);
+    }
   }
 
-  updateLive() {
+  syncSliders() {
+    if (elements.simYaw) elements.simYaw.value = String(Math.round(this.simYawDeg));
+    if (elements.simPitch) elements.simPitch.value = String(Math.round(this.simPitchDeg));
+    if (elements.simYawVal) {
+      const y = Math.round(this.simYawDeg);
+      elements.simYawVal.textContent = `${y >= 0 ? '+' : ''}${y}°`;
+    }
+    if (elements.simPitchVal) {
+      const p = Math.round(this.simPitchDeg);
+      elements.simPitchVal.textContent = `${p >= 0 ? '+' : ''}${p}°`;
+    }
+  }
+
+  handlePointerMove(event) {
+    if (!this.isGazeControlActive()) return;
+    const rect = elements.app.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    this.gaze.setSimulatedCursor(x, y);
+    this.simYawDeg = Math.round(((x / this.viewport.width) - 0.5) * 38);
+    this.simPitchDeg = Math.round((0.5 - (y / this.viewport.height)) * 28);
+    this.syncSliders();
+  }
+
+  handleGlassesSimClick(event) {
+    const button = event.target.closest('[data-sim]');
+    if (!button) return;
+    const action = button.dataset.sim;
+    if (action === 'toggle-mode') {
+      this.toggleControlMode();
+      return;
+    }
+    if (action === 'recenter') {
+      this.recenterSpatial();
+      return;
+    }
+    if (action === 'sim-fallback') {
+      if (resolveControlMode(this.game) !== 'gaze') {
+        this.showToast('当前已是镜腿模式。');
+        return;
+      }
+      if (this.ui.gazeFallback) {
+        this.ui.gazeFallback = false;
+        this.syncControlModeRuntime();
+        this.showToast('已恢复模拟视线传感器。');
+      } else {
+        this.gaze.stop();
+        this.ui.gazeFallback = true;
+        this.ui.gazeActive = false;
+        this.ui.gazeFocusId = '';
+        this.ui.gazeFocusLabel = '';
+        this.showToast('已模拟传感器全部失效：自动降级为镜腿操控。');
+      }
+      this.render();
+      return;
+    }
+    if (action === 'swipe-up') this.dispatchTempleEvent('SwipeUp');
+    if (action === 'swipe-down') this.dispatchTempleEvent('SwipeDown');
+    if (action === 'tap') this.dispatchTempleEvent('Enter');
+    if (action === 'double-tap') this.dispatchTempleEvent('DoubleTap');
+    if (action === 'cycle-tts') {
+      this.cycleTtsMode();
+      return;
+    }
+    if (action === 'voice-send') {
+      const text = elements.simVoiceInput?.value?.trim() || '';
+      if (!text) {
+        this.showToast('请输入模拟语音口令（例如：星图 / 定位月镜 / 建造）。');
+        return;
+      }
+      if (!this.executeVoiceCommand(text)) {
+        this.showToast(`未识别语音口令：${text}`);
+      } else if (elements.simVoiceInput) {
+        elements.simVoiceInput.value = '';
+      }
+    }
+  }
+
+  recenterSpatial() {
+    this.simYawDeg = 0;
+    this.simPitchDeg = 0;
+    this.syncSliders();
+    if (this.isGazeControlActive()) {
+      this.gaze.recenter();
+      this.showToast('视线准星已校准回正。');
+    } else {
+      this.showToast('当前为镜腿操控模式，无需校准视线。');
+    }
+  }
+
+  handleViewportTap(event) {
+    if (this.ui.screen === 'boot' || this.ui.screen === 'battle') return;
+    // Strict mode separation: in active gaze mode, direct mouse clicks are blocked
+    // so the preview accurately demonstrates pure dwell confirmation.
+    if (this.isGazeControlActive()) {
+      this.showToast('当前为视线控制模式：将指针移至按钮停留一圈确认（或点击下方切换镜腿）。');
+      return;
+    }
+
+    const actionEl = event.target.closest('[data-action]');
+    if (!actionEl) return;
+    const action = actionEl.dataset.action;
+    if (action === 'continue') this.continueFromMenu();
+    if (action === 'toggle-control') this.toggleControlMode();
+    if (action === 'cycle-tts') this.cycleTtsMode();
+    if (action === 'toggle-upkeep') this.toggleColonyUpkeep();
+    if (action === 'reset') this.requestReset();
+    if (action === 'exit') this.requestExit();
+    if (action === 'start-colony') this.startColony(actionEl.dataset.planetId);
+    if (action === 'go-bridge') this.goBridgeZone(actionEl.dataset.zone);
+    if (action === 'go-menu') this.goMenu();
+    if (action === 'go-starfield') this.goStarfield();
+    if (action === 'starfield-sector') this.selectStarfieldSector(Number(actionEl.dataset.sector));
+    if (action === 'open-planet') this.openPlanet(actionEl.dataset.planetId);
+    if (action === 'go-mail') this.goMail();
+    if (action === 'go-travel') this.goTravel();
+    if (action === 'go-trade') this.goTrade();
+    if (action === 'build') this.buildFleet();
+    if (action === 'repair') this.repairFleet();
+    if (action === 'voice-listen') this.triggerVoiceListen();
+    if (action === 'open-mail') this.openMailEvent(actionEl.dataset.eventId);
+    if (action === 'mail-option') this.selectMailOption(Number(actionEl.dataset.optionIndex));
+    if (action === 'mail-speak') this.toggleReadActiveMail();
+    if (action === 'trade-offer') this.tradeOffer(actionEl.dataset.offerId);
+    if (action === 'prepare-expedition') this.prepareExpedition(actionEl.dataset.planetId);
+    if (action === 'open-colonize') this.openColonize();
+    if (action === 'confirm-colonize') this.confirmColonize();
+    if (action === 'return-colony') this.returnColony();
+    if (action === 'adjust-investment') this.adjustInvestment(Number(actionEl.dataset.delta));
+    if (action === 'confirm-expedition') this.confirmExpedition();
+    if (action === 'finish-result') this.finishResult();
+    if (action === 'go-back') this.goBack();
+  }
+
+  dispatchTempleEvent(code) {
     const now = Date.now();
-    const claim = Game.getClaimWindow(this.game, now);
-    const harvestStatus = document.querySelector('#auto-harvest-status');
-    if (harvestStatus) {
-      harvestStatus.textContent = claim.ready
-        ? '可结算产出等待自动入库'
-        : `${Math.max(1, Math.ceil(claim.nextClaimMs / 1000))} 秒后自动收获`;
-    }
-
-    if (this.game.fleet.expedition) {
-      const travel = this.buildTravelData(this.game.fleet.expedition, now);
-      const seconds = document.querySelector('#travel-seconds');
-      const progress = document.querySelector('#travel-progress');
-      if (seconds) seconds.textContent = `${travel.secondsLeft} 秒`;
-      if (progress) progress.textContent = `${travel.progress}%`;
-    }
-  }
-
-  render() {
-    this.renderSpatialMode();
-    this.renderHeader();
-    this.renderResources();
-    this.renderViewport();
-    this.refreshFocus();
-  }
-
-  renderSpatialMode() {
-    elements.app.classList.toggle('spatial-mode', this.spatialMode);
-    elements.dofNav.hidden = !this.spatialMode;
-    if (!this.spatialMode) this.resetSpatialMotion();
-  }
-
-  applySpatialMotion(motion, angles = { yaw: 0, pitch: 0 }) {
-    elements.app.style.setProperty('--spatial-view-x', `${motion.viewX}px`);
-    elements.app.style.setProperty('--spatial-view-y', `${motion.viewY}px`);
-    elements.app.style.setProperty('--spatial-view-rotate', `${motion.viewRotate}deg`);
-    elements.app.style.setProperty('--spatial-view-scale', String(motion.viewScale));
-    elements.app.style.setProperty('--spatial-nav-x', `${motion.navX}px`);
-    elements.app.style.setProperty('--spatial-nav-rotate', `${motion.navRotate}deg`);
-    elements.app.style.setProperty('--spatial-control-x', `${motion.controlX}px`);
-    this.spatialOrientationLabel = `YAW ${formatSignedAngle(angles.yaw)} · PITCH ${formatSignedAngle(angles.pitch)}`;
-    if (this.spatialMode) this.renderDofNav();
-  }
-
-  updateSpatialFromPointer(event) {
-    if (!this.spatialMode) return;
-    const bounds = elements.app.getBoundingClientRect();
-    if (!bounds.width || !bounds.height) return;
-    const normalizedX = clamp(((event.clientX - bounds.left) / bounds.width) * 2 - 1, -1, 1);
-    const normalizedY = clamp(((event.clientY - bounds.top) / bounds.height) * 2 - 1, -1, 1);
-    const yaw = normalizedX * ((GAZE_CONFIG.horizontalFieldOfViewDegrees * Math.PI) / 360);
-    const pitch = -normalizedY * ((GAZE_CONFIG.verticalFieldOfViewDegrees * Math.PI) / 360);
-    this.applySpatialMotion(spatialMotionFromAngles(yaw, pitch), { yaw, pitch });
-  }
-
-  resetSpatialMotion() {
-    this.applySpatialMotion(spatialMotionFromAngles(0, 0), { yaw: 0, pitch: 0 });
-  }
-
-  renderDofNav(candidates = this.visibleFocusables(), index = this.focusedIndex) {
-    if (!this.spatialMode || candidates.length === 0 || index < 0) {
-      elements.dofNav.hidden = true;
-      elements.dofNav.innerHTML = '';
-      return;
-    }
-    const labelAt = (offset) => {
-      const targetIndex = (index + offset + candidates.length) % candidates.length;
-      return candidates[targetIndex].textContent.replace(/\s+/g, ' ').trim();
-    };
-    const card = (offset, slot, className, visible) => (
-      visible
-        ? `<button class="${className}" data-dof-offset="${offset}">
-            <span class="dof-slot">${slot}</span>
-            <span class="dof-label">${escapeHtml(labelAt(offset))}</span>
-          </button>`
-        : ''
-    );
-    elements.dofNav.hidden = false;
-    elements.dofNav.innerHTML = `
-      <div class="dof-track">
-        ${card(-1, '上一项', 'dof-card dof-prev', candidates.length > 1)}
-        ${card(0, '当前焦点', 'dof-card dof-current', true)}
-        ${card(1, '下一项', 'dof-card dof-next', candidates.length > 2)}
-      </div>
-      <div class="dof-telemetry">
-        <span>${escapeHtml(this.spatialOrientationLabel || 'YAW +00° · PITCH +00°')}</span>
-        <span>GYRO FOCUS</span>
-      </div>
-    `;
-  }
-
-  renderHeader() {
-    const visible = this.showsTicker();
-    elements.telemetry.hidden = !visible;
-    elements.telemetry.style.display = visible ? 'flex' : 'none';
-    if (!visible) return;
-    if (this.renderedTickerText === this.ambientTickerText && elements.telemetry.innerHTML) return;
-    this.renderedTickerText = this.ambientTickerText;
-    const tickerCopy = escapeHtml(this.ambientTickerText);
-    elements.telemetry.innerHTML = `
-      <div class="telemetry-window">
-        <div class="telemetry-track">
-          <div class="telemetry-group">
-            <span class="telemetry-copy">${tickerCopy}</span>
-            <span class="telemetry-separator">···</span>
-          </div>
-          <div class="telemetry-group">
-            <span class="telemetry-copy">${tickerCopy}</span>
-            <span class="telemetry-separator">···</span>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  renderResources() {
-    const visible = this.screen === 'overview' || this.screen === 'fleet';
-    elements.resources.hidden = !visible;
-    elements.resources.style.display = visible ? 'grid' : 'none';
-    if (!visible) {
-      elements.resources.innerHTML = '';
-      return;
-    }
-    const available = Game.getAvailableShips(this.game);
-    const resources = [
-      ['人口', this.game.resources.population, ''],
-      ['能源', this.game.resources.energy, ''],
-      ['合金', this.game.resources.alloy, ''],
-      ['舰船', this.game.fleet.damaged ? `${available}/${this.game.resources.ships}` : available, this.game.fleet.damaged ? 'warning' : ''],
-    ];
-    elements.resources.innerHTML = resources.map(([label, value, extra]) => `
-      <span class="resource-cell">
-        <span class="resource-key">${label}</span>
-        <span class="resource-value ${extra}">${value}</span>
-      </span>
-    `).join('');
-  }
-
-  showsTicker() {
-    return !['boot', 'menu', 'opening', 'battle', 'result'].includes(this.screen);
-  }
-
-  renderViewport() {
-    const renderer = {
-      boot: this.renderBoot,
-      menu: this.renderMenu,
-      opening: this.renderOpening,
-      overview: this.renderOverview,
-      map: this.renderMap,
-      planet: this.renderPlanet,
-      colonize: this.renderColonize,
-      fleet: this.renderFleet,
-      mail: this.renderMail,
-      'mail-detail': this.renderMailDetail,
-      trade: this.renderTrade,
-      expedition: this.renderExpedition,
-      travel: this.renderTravel,
-      battle: this.renderBattle,
-      result: this.renderResult,
-    }[this.screen];
-    elements.viewport.innerHTML = renderer ? renderer.call(this) : this.renderOverview();
-    this.updateLive();
-  }
-
-  renderBoot() {
-    return `
-      <section class="screen screen-fill"><div class="boot-screen">
-        <strong class="boot-title">英仙座远航</strong>
-        <span class="boot-caption">远征舰队系统初始化中</span>
-        <div class="boot-progress-track"><div class="boot-progress-fill"></div></div>
-      </div></section>
-    `;
-  }
-
-  renderMenu() {
-    const owned = Game.getOwnedPlanets(this.game).length;
-    const started = this.game.started;
-    const primary = started ? '继续远征' : '选择初始殖民地';
-    const upkeepEnabled = Boolean(this.game.settings.colonyUpkeepEnabled);
-    const restart = started
-      ? `<button class="${this.resetArmed ? 'action-button primary' : 'action-button quiet'}" data-action="menu-restart">${this.resetArmed ? '再次确认新远征' : '开始新远征'}</button>`
-      : '';
-    return `
-      <section class="screen screen-fill"><div class="menu-screen">
-        <div class="menu-panel">
-          <span class="menu-eyebrow">本地远征存档</span>
-          <h1 class="menu-title">英仙座远航</h1>
-          <p class="menu-status">${started ? `已控制 ${owned}/10 行星座标 · 舰队 ${Game.getAvailableShips(this.game)}` : '等待建立第一座殖民地'}</p>
-          <p class="menu-note">离线最多累计 30 分钟</p>
-          <p class="menu-note">稳定度越低，殖民地日常维持消耗越高</p>
-          <div class="menu-rule"></div>
-          <div class="menu-actions">
-            <button class="action-button primary" data-action="menu-continue">${primary}</button>
-            <button class="action-button quiet" data-action="menu-colony-upkeep">殖民地维持：${upkeepEnabled ? '开启' : '关闭'}</button>
-            ${restart}
-            <button class="action-button quiet" data-action="menu-exit">退出游戏</button>
-          </div>
-        </div>
-      </div></section>
-    `;
-  }
-
-  renderOpening() {
-    const rows = PLANETS.filter((planet) => planet.page === 1).map((planet, index) => `
-      <button class="opening-row" data-action="start" data-planet="${planet.id}">
-        <span class="planet-index">0${index + 1}</span>
-        <span class="opening-copy">
-          <strong class="opening-name">${planet.name}</strong>
-          <span class="opening-flavor">${planet.flavor}</span>
-        </span>
-        <span class="opening-outputs">${outputLine(planet)}</span>
-        <span class="planet-enter">›</span>
-      </button>
-    `).join('');
-    return `
-      <section class="screen">
-        <header class="screen-head">
-          <h1 class="screen-title">建立第一座殖民地</h1>
-          <span class="screen-kicker">选择初始据点</span>
-        </header>
-        <p class="screen-copy">3DoF 转头换焦点、N 模拟点头；平面模式上下选择并 Enter 确认。</p>
-        <div class="opening-list">${rows}</div>
-      </section>
-    `;
-  }
-
-  renderOverview() {
-    const next = this.firstNextTarget();
-    const owned = Game.getOwnedPlanets(this.game).length;
-    const claim = Game.getClaimWindow(this.game, Date.now());
-    const harvestStatus = claim.ready
-      ? '可结算产出等待自动入库'
-      : `${Math.max(1, Math.ceil(claim.nextClaimMs / 1000))} 秒后自动收获`;
-    const mailCount = this.game.pendingEvents.length;
-    const colonyUpkeep = Game.getProjectedColonyUpkeep(this.game, Game.CYCLE_MS);
-    const fleetStatus = this.game.resources.ships === 0
-      ? '无可用舰船'
-      : this.game.fleet.damaged > 0
-        ? `战损 ${this.game.fleet.damaged}`
-        : '舰队完好';
-    const warning = this.game.fleet.maintenanceOverdue
-      ? '<p class="objective-line">[!] 维持资源不足，建造与维修已锁定。</p>'
-      : '';
-    const upkeepText = colonyUpkeep.enabled
-      ? `日常维持 ${formatUpkeep(colonyUpkeep.rounded)} · 稳定低则消耗高`
-      : '日常维持已关闭 · 可在菜单开启';
-    return `
-      <section class="screen">
-        <header class="screen-head">
-          <h1 class="screen-title">殖民地总览</h1>
-          <span class="screen-kicker">${owned}/10 行星</span>
-        </header>
-        <div class="overview-clean">
-          <p class="objective-line">${next ? `下一目标 · ${next.name}  ${next.colonizationShips ? '殖民' : '敌对'}` : '十颗行星已全部接管'}</p>
-          <div class="harvest-status">
-            <span class="claim-copy">
-              <strong class="claim-title">行星产出自动入库</strong>
-              <span class="claim-meta">${owned} 颗己方行星 · <span id="auto-harvest-status">${harvestStatus}</span></span>
-              <span class="claim-meta">${upkeepText}</span>
-            </span>
-            <span class="claim-auto-status">自动</span>
-          </div>
-          <button class="mail-entry" data-action="mail">殖民邮件 · ${mailCount} 封待处理  ›</button>
-          <div class="overview-actions">
-            <button class="action-button quiet" data-action="map">星图</button>
-            <button class="action-button quiet" data-action="fleet">舰队</button>
-          </div>
-          <div class="panel-line">
-            <span class="screen-meta">可用舰船 ${Game.getAvailableShips(this.game)}</span>
-            <span class="screen-meta">${fleetStatus}</span>
-          </div>
-          ${warning}
-        </div>
-      </section>
-    `;
-  }
-
-  renderMap() {
-    const rows = PLANETS.filter((planet) => planet.page === this.mapPage).map((planet) => {
-      const state = this.game.planets[planet.id];
-      const rowClass = state.owner === 'player' ? 'planet-button owned' : 'planet-button';
-      const marker = state.owner === 'player'
-        ? '控制'
-        : planet.hostile
-          ? '敌对'
-          : '殖民';
-      return `
-        <button class="${rowClass}" data-action="open-planet" data-planet="${planet.id}">
-          <span class="planet-level">${marker}</span>
-          <span class="planet-button-copy">
-            <strong class="planet-button-name">${planet.name}</strong>
-            <span class="planet-button-meta">${ownerLabel(state.owner)}</span>
-          </span>
-          <span class="planet-enter">›</span>
-        </button>
-      `;
-    }).join('');
-    return `
-      <section class="screen">
-        <header class="screen-head">
-          <h1 class="screen-title">星图</h1>
-          <span class="screen-kicker">${this.mapPage}/4 · ${PAGE_LABELS[this.mapPage]}</span>
-        </header>
-        <div class="planet-list">${rows}</div>
-        <footer class="map-footer map-navigation">
-          <button class="action-button quiet compact" data-action="page-delta" data-delta="-1">上一页</button>
-          <button class="action-button quiet compact" data-action="page-delta" data-delta="1">下一页</button>
-          <button class="action-button quiet compact" data-action="overview">返回总览</button>
-        </footer>
-      </section>
-    `;
-  }
-
-  renderPlanet() {
-    const planet = PLANET_BY_ID[this.selectedPlanetId];
-    if (!planet) return this.renderMap();
-    const state = this.game.planets[planet.id];
-    const isOwned = state.owner === 'player';
-    const isEnemy = Boolean(planet.hostile) && !isOwned;
-    const canColonize = planet.originOwner === 'unowned' && !isOwned;
-    const requirementLabel = planet.colonizationShips
-      ? isOwned
-        ? '殖民状态'
-        : '殖民需求'
-      : '推荐投入';
-    const requirementValue = planet.colonizationShips
-      ? isOwned
-        ? '已接入'
-        : planet.colonizationShips
-      : planet.recommended || '—';
-    const primary = isEnemy
-      ? '<button class="action-button primary" data-action="prepare-expedition">配置远征</button>'
-      : canColonize
-        ? '<button class="action-button primary" data-action="open-colonize">殖民</button>'
-      : isOwned && planet.originOwner !== 'unowned'
-        ? `<button class="${this.returnArmed ? 'action-button primary' : 'action-button quiet'}" data-action="return-colony">${this.returnArmed ? '再次确认归还' : '归还殖民地'}</button>`
-        : '';
-    return `
-      <section class="screen">
-        <header class="screen-head">
-          <h1 class="screen-title">${planet.name}</h1>
-          <span class="screen-kicker">${ownerLabel(state.owner)}${planet.hostile ? ' · 敌对' : ''}</span>
-        </header>
-        <div class="detail-clean">
-          <p class="detail-clean-copy">${planet.flavor}</p>
-          <div class="detail-clean-stats">
-            <div class="detail-clean-stat"><span class="detail-clean-key">每分钟产出</span><span class="detail-clean-value">${outputLine(planet)}</span></div>
-            <div class="detail-clean-stat"><span class="detail-clean-key">稳定度</span><span class="detail-clean-value">${Math.round(state.stability)}</span></div>
-            <div class="detail-clean-stat"><span class="detail-clean-key">科研值</span><span class="detail-clean-value">${state.research} / 100</span></div>
-            ${isOwned ? `<div class="detail-clean-stat"><span class="detail-clean-key">每分钟维持</span><span class="detail-clean-value">${this.game.settings.colonyUpkeepEnabled ? formatUpkeep(Game.getColonyUpkeepRate(state.stability).rounded) : '已关闭'} · 稳定修正 x${Game.getColonyUpkeepMultiplier(state.stability).toFixed(2)}</span></div>` : ''}
-            <div class="detail-clean-stat"><span class="detail-clean-key">${requirementLabel}</span><span class="detail-clean-value">${requirementValue}</span></div>
-          </div>
-          <div class="detail-clean-actions">
-            <button class="action-button quiet" data-action="map">返回星图</button>
-            ${primary}
-          </div>
-        </div>
-      </section>
-    `;
-  }
-
-  renderFleet() {
-    const available = Game.getAvailableShips(this.game);
-    const build = Game.getBuildCost(this.game);
-    const repair = Game.getRepairCost(this.game);
-    const researchCost = Game.getResearchCostFactor(this.game);
-    return `
-      <section class="screen">
-        <header class="screen-head">
-          <h1 class="screen-title">远征舰队</h1>
-          <span class="screen-kicker">最高科研值 ${Game.getHighestResearch(this.game)} · 成本 x${researchCost.toFixed(2)}</span>
-        </header>
-        <div class="fleet-clean">
-          <div class="fleet-hero">
-            <strong class="fleet-hero-number">${available}</strong>
-            <span class="fleet-hero-copy">可用舰船<br>总量 ${this.game.resources.ships} · 战损 ${this.game.fleet.damaged}</span>
-          </div>
-          <div class="fleet-action-row">
-            <button class="action-button primary" data-action="build">建造 20</button>
-            <button class="action-button" data-action="repair">维修 10</button>
-          </div>
-          <span class="fleet-cost-inline">建造：人 ${build.population} / 能 ${build.energy} / 合 ${build.alloy}</span>
-          <span class="fleet-cost-inline">维修：人 ${repair.population} / 能 ${repair.energy} / 合 ${repair.alloy}</span>
-          ${this.game.fleet.maintenanceOverdue ? '<p class="objective-line">[!] 维持资源不足，建造与维修已锁定。</p>' : ''}
-          <div class="fleet-tools">
-            <button class="action-button quiet" data-action="trade">阵营贸易</button>
-            <button class="action-button quiet" data-action="overview">返回总览</button>
-          </div>
-        </div>
-      </section>
-    `;
-  }
-
-  renderColonize() {
-    const planet = PLANET_BY_ID[this.selectedPlanetId];
-    if (!planet) return this.renderMap();
-    const available = Game.getAvailableShips(this.game);
-    const required = planet.colonizationShips;
-    const canStart = available >= required;
-    return `
-      <section class="screen">
-        <header class="screen-head">
-          <h1 class="screen-title">${planet.name}</h1>
-          <span class="screen-kicker">殖民</span>
-        </header>
-        <div class="expedition-clean">
-          <div class="expedition-top">
-            ${expeditionMetric('可用舰船', available)}
-            ${expeditionMetric('殖民需求', required)}
-            ${expeditionMetric('预计结果', canStart ? '可殖民' : '不足')}
-          </div>
-          <p class="expedition-alert">达到所需舰船后即可殖民。成功后，${required} 艘殖民舰队会全部损耗。</p>
-          <div class="expedition-actions">
-            <button class="action-button quiet" data-action="planet">返回</button>
-            <button class="action-button ${canStart ? 'primary' : 'disabled'}" data-action="confirm-colonize">确认殖民</button>
-          </div>
-        </div>
-      </section>
-    `;
-  }
-
-  renderMail() {
-    const rows = this.game.pendingEvents.map((mail, index) => `
-      <button class="${mail.templateId === 'lost-freighter' ? 'mail-row alarm' : 'mail-row'}" data-action="open-mail" data-event="${mail.id}">
-        <span class="mail-index">0${index + 1}</span>
-        <span class="mail-copy">
-          <strong class="mail-title">${mail.title}</strong>
-          <span class="mail-source">${mail.planetId ? `${mail.source} / ${PLANET_BY_ID[mail.planetId].name}` : mail.source}</span>
-        </span>
-        <span class="planet-enter">›</span>
-      </button>
-    `).join('');
-    return `
-      <section class="screen">
-        <header class="screen-head">
-          <h1 class="screen-title">殖民邮件</h1>
-          <span class="screen-kicker">${this.game.pendingEvents.length}/3 待处理</span>
-        </header>
-        ${rows ? `<div class="mail-list">${rows}</div>` : '<div class="empty-box"><span>[ EMPTY ]</span><span>下一封邮件将在 30 至 120 秒内抵达。</span></div>'}
-        <footer class="map-footer">
-          <span class="screen-meta">离线计时仍会生成邮件</span>
-          <button class="action-button compact" data-action="overview">返回总览</button>
-        </footer>
-      </section>
-    `;
-  }
-
-  renderMailDetail() {
-    const mail = this.game.pendingEvents.find((item) => item.id === this.activeEventId);
-    if (!mail) return this.renderMail();
-    const options = mail.options.map((option, index) => `
-      <button class="choice-button ${index === this.selectedOptionIndex ? 'selected' : ''}" data-action="select-option" data-option="${index}">
-        <span>${option.label}</span>
-        <span class="choice-preview">${option.preview}</span>
-      </button>
-    `).join('');
-    return `
-      <section class="screen">
-        <header class="screen-head">
-          <h1 class="screen-title">${mail.title}</h1>
-          <span class="screen-kicker">${mail.source}</span>
-        </header>
-        <div class="mail-detail">
-          <p class="mail-body">${mail.body}</p>
-          ${options}
-          <div class="action-row">
-            <button class="action-button quiet compact" data-action="mail">返回邮箱</button>
-          </div>
-        </div>
-      </section>
-    `;
-  }
-
-  renderTrade() {
-    const rows = Game.TRADE_OFFERS.map((offer) => {
-      const quote = Game.getTradeQuote(this.game, offer.id);
-      return `
-        <article class="trade-row">
-          <span class="trade-copy">
-            <strong class="trade-title">${FACTIONS[offer.faction].shortName} / ${offer.name}</strong>
-            <span class="trade-meta">好感加成 ${Math.round((1 - quote.factor) * 100)}%</span>
-          </span>
-          <span class="trade-price">${resourceLabel(offer.give.resource)} ${quote.required} → ${resourceLabel(offer.receive.resource)} ${offer.receive.amount}</span>
-          <button class="action-button compact" data-action="trade-offer" data-offer="${offer.id}">交换</button>
-        </article>
-      `;
-    }).join('');
-    return `
-      <section class="screen screen-fill trade-screen">
-        <header class="screen-head">
-          <h1 class="screen-title">阵营贸易</h1>
-          <span class="screen-kicker trade-relations">海帕 ${signed(this.game.relations.starCore)} · 陆巡 ${signed(this.game.relations.heavyWall)}</span>
-        </header>
-        <div class="scroll-content"><div class="trade-list">${rows}</div></div>
-        <footer class="map-footer trade-footer">
-          <span class="screen-meta">好感越高，支付量越低</span>
-          <button class="action-button compact" data-action="overview">返回总览</button>
-        </footer>
-      </section>
-    `;
-  }
-
-  renderExpedition() {
-    const planet = PLANET_BY_ID[this.selectedPlanetId];
-    if (!planet) return this.renderMap();
-    const max = Game.getMaxInvestment(this.game);
-    const investment = clamp(this.investment, 0, max);
-    const available = Game.getAvailableShips(this.game);
-    const winChance = Game.getEstimatedWinChance(planet, investment);
-    const risk = winChance === 0
-      ? '[!] 投入低于最低建议，远征几乎没有胜算'
-      : winChance === 50
-        ? '[~] 势均力敌，预计胜负各半'
-        : winChance < 50
-          ? `[~] 当前投入偏低，预计胜率 ${winChance}%`
-          : `[+] 当前投入占优，预计胜率 ${winChance}%`;
-    return `
-      <section class="screen">
-        <header class="screen-head">
-          <h1 class="screen-title">${planet.name}</h1>
-          <span class="screen-kicker">敌对目标</span>
-        </header>
-        <div class="expedition-clean">
-          <div class="expedition-top">
-            <div class="expedition-metric">
-              <span class="expedition-metric-key">可用舰船</span>
-              <strong class="expedition-metric-value">${available}</strong>
-            </div>
-            <div class="expedition-metric">
-              <span class="expedition-metric-key">推荐投入</span>
-              <strong class="expedition-metric-value">${planet.recommended}</strong>
-            </div>
-            <div class="expedition-metric">
-              <span class="expedition-metric-key">预计胜率</span>
-              <strong class="expedition-metric-value">${winChance}%</strong>
-            </div>
-          </div>
-          <p class="expedition-alert">${risk}</p>
-          <p class="expedition-rule">出征舰队不能超过可用舰船；每 10 艘消耗人口、能源、合金各 10。</p>
-          <div class="investment-clean">
-            <button class="action-button" data-action="adjust" data-delta="-10">−10</button>
-            <div class="investment-value-clean">
-              <strong class="investment-value-number">${investment}</strong>
-              <span class="investment-value-caption">出征舰船 / 上限 ${max}</span>
-            </div>
-            <button class="action-button" data-action="adjust" data-delta="10">+10</button>
-          </div>
-          <div class="expedition-actions">
-            <button class="action-button quiet" data-action="planet">返回</button>
-            <button class="action-button primary" data-action="confirm-expedition">确认远征</button>
-          </div>
-        </div>
-      </section>
-    `;
-  }
-
-  renderTravel() {
-    const travel = this.buildTravelData(this.game.fleet.expedition, Date.now());
-    if (!travel) return this.renderOverview();
-    return `
-      <section class="screen screen-fill">
-        <header class="screen-head">
-          <h1 class="screen-title">远征舰队航行中</h1>
-          <span id="travel-seconds" class="screen-kicker">${travel.secondsLeft} 秒</span>
-        </header>
-        <div class="travel-stage">
-          <div class="travel-endpoints"><span>${travel.fromLabel}</span><span>${travel.toLabel}</span></div>
-          <div class="travel-track">
-            <div class="travel-line"></div>
-            <div class="travel-progress" style="width: ${travel.progress}%;"></div>
-          </div>
-          <div class="travel-caption"><span>航线占用：唯一远征舰队</span><span id="travel-progress">${travel.progress}%</span></div>
-          <div class="status-note">结果已在出发时确定。关闭页面不会取消本次远征。</div>
-          <button class="action-button" data-action="overview">返回总览等待</button>
-        </div>
-      </section>
-    `;
-  }
-
-  renderBattle() {
-    const result = this.result;
-    return `
-      <section class="screen screen-fill">
-        <div class="battle-stage ${result.cgType}">
-          <div class="battle-cg">
-            <div class="battle-grid-line battle-grid-horizontal"></div>
-            <div class="battle-grid-line battle-grid-vertical"></div>
-            <div class="battle-scan"></div>
-            <div class="battle-planet">
-              <div class="battle-planet-core"></div>
-              <div class="battle-planet-ring planet-ring-a"></div>
-              <div class="battle-planet-ring planet-ring-b"></div>
-            </div>
-            <div class="battle-fleet">
-              <div class="battle-ship"></div>
-              <div class="battle-ship"></div>
-              <div class="battle-ship"></div>
-              <div class="battle-ship"></div>
-            </div>
-            <div class="battle-enemy">
-              <div class="battle-enemy-ship"></div>
-              <div class="battle-enemy-ship"></div>
-              <div class="battle-enemy-ship"></div>
-            </div>
-            <div class="battle-laser battle-laser-a"></div>
-            <div class="battle-laser battle-laser-b"></div>
-            <div class="battle-impact"></div>
-          </div>
-          <div class="battle-copy">
-            <span class="battle-signal">FLEET CONTACT</span>
-            <strong class="battle-title">${result.title}</strong>
-            <span class="battle-subtitle">${result.targetName} / 战损 ${result.lostShips}</span>
-          </div>
-        </div>
-      </section>
-    `;
-  }
-
-  renderResult() {
-    const result = this.result;
-    if (!result) return this.renderOverview();
-    const target = PLANET_BY_ID[result.targetId];
-    const owned = Game.getOwnedPlanets(this.game).length;
-    return `
-      <section class="screen">
-        <header class="screen-head">
-          <h1 class="screen-title">远征结算</h1>
-        </header>
-        <div class="result-layout">
-          <div class="result-hero">
-            <strong class="result-title">${result.title}</strong>
-            <span class="screen-kicker">${result.won ? '占领成功' : '远征失败'}</span>
-            <span class="result-copy">${result.text}</span>
-            <span class="screen-meta">${owned >= 10 ? '十星区已全部接管' : '修复舰队后继续推进'}</span>
-          </div>
-          <div class="result-stats">
-            <div class="open-panel">
-              <div class="panel-line"><span class="panel-line-label">目标</span><span class="panel-line-value">${result.targetName}</span></div>
-              <div class="panel-line"><span class="panel-line-label">投入</span><span class="panel-line-value">${result.investment} / ${result.recommended}</span></div>
-              <div class="panel-line"><span class="panel-line-label">战损</span><span class="panel-line-value">${result.lostShips} 舰</span></div>
-              <div class="panel-line"><span class="panel-line-label">新产出</span><span class="panel-line-value">${result.won && target ? outputLine(target) : '未接入'}</span></div>
-            </div>
-            <button class="action-button primary" data-action="finish-result">返回总览</button>
-          </div>
-        </div>
-      </section>
-    `;
-  }
-
-  visibleFocusables() {
-    const roots = [elements.viewport];
-    const candidates = roots.flatMap((root) => [...root.querySelectorAll('[data-action]')]);
-    if (this.screen === 'map') {
-      candidates.sort((left, right) => {
-        const priority = (element) => {
-          if (element.matches('.planet-button')) return 0;
-          if (element.matches('.page-tab')) return 1;
-          return 2;
-        };
-        return priority(left) - priority(right);
-      });
-    }
-    return candidates.filter((element) => (
-      !element.disabled
-      && !element.classList.contains('disabled')
-      && !element.hidden
-      && (this.spatialMode || element.getClientRects().length > 0)
-    ));
-  }
-
-  focusFromPointer(event) {
-    const element = event.target.closest?.('[data-action]');
-    if (!element || !elements.viewport.contains(element)) return;
-    const candidates = this.visibleFocusables();
-    const index = candidates.indexOf(element);
-    if (index >= 0 && this.focusKeyFor(element) !== this.focusedKey) {
-      this.setFocusedIndex(index, candidates);
-    }
-  }
-
-  focusKeyFor(element) {
-    const data = element.dataset;
-    const parts = [
-      data.action,
-      data.planet,
-      data.page,
-      data.delta,
-      data.event,
-      data.option,
-      data.offer,
-    ].filter((value) => value !== undefined && value !== '');
-    return parts.join(':');
-  }
-
-  preferredFocus(candidates) {
-    if (this.screen === 'map') {
-      const planet = candidates.find((element) => element.matches('.planet-button'));
-      if (planet) return planet;
-    }
-    if (this.screen === 'mail-detail') {
-      const firstOption = candidates.find((element) => element.dataset.action === 'select-option');
-      if (firstOption) return firstOption;
-    }
-    if (this.screen === 'expedition') {
-      const increase = candidates.find((element) => (
-        element.dataset.action === 'adjust' && element.dataset.delta === '10'
-      ));
-      if (increase) return increase;
-    }
-    return candidates.find((element) => element.classList.contains('primary')) || candidates[0];
-  }
-
-  refreshFocus() {
-    const candidates = this.visibleFocusables();
-    const context = this.screen;
-    if (candidates.length === 0) {
-      this.focusedKey = '';
-      this.focusedIndex = -1;
-      this.focusContext = context;
-      elements.control.hidden = true;
-      elements.dofNav.hidden = true;
-      elements.dofNav.innerHTML = '';
-      return;
-    }
-
-    const descriptors = candidates.map((element) => ({ id: this.focusKeyFor(element) }));
-    let index = this.focusContext === context
-      ? findFocusIndex(descriptors, this.focusedKey)
-      : -1;
-    if (index < 0) {
-      index = candidates.indexOf(this.preferredFocus(candidates));
-    }
-    this.focusContext = context;
-    this.setFocusedIndex(index, candidates);
-  }
-
-  setFocusedIndex(index, candidates = this.visibleFocusables()) {
-    if (candidates.length === 0) return;
-    const nextIndex = Math.max(0, Math.min(candidates.length - 1, index));
-    candidates.forEach((element) => element.classList.remove('focused'));
-    const focused = candidates[nextIndex];
-    focused.classList.add('focused');
-    this.focusedIndex = nextIndex;
-    this.focusedKey = this.focusKeyFor(focused);
-    elements.control.hidden = false;
-    const label = focused.textContent.replace(/\s+/g, ' ').trim();
-    elements.control.innerHTML = `
-      <span class="control-prefix">${this.spatialMode ? '3DoF' : '镜腿'}</span>
-      <span class="control-position">${nextIndex + 1}/${candidates.length}</span>
-      <span class="control-focus">当前：${escapeHtml(label)}</span>
-      <span class="control-help">${this.spatialMode ? '陀螺仪转头换焦点 · N 点头确认 · 双击返回' : '上下选择 · Enter 单击确认 · Backspace 返回'}</span>
-    `;
-    this.renderDofNav(candidates, nextIndex);
-    if (!this.spatialMode) {
-      focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    }
-  }
-
-  moveFocus(delta) {
-    const candidates = this.visibleFocusables();
-    if (candidates.length === 0) return;
-    const current = findFocusIndex(
-      candidates.map((element) => ({ id: this.focusKeyFor(element) })),
-      this.focusedKey,
-    );
-    const next = moveFocusIndex(current, candidates.length, delta);
-    this.setFocusedIndex(next, candidates);
-  }
-
-  activateFocus() {
-    const candidates = this.visibleFocusables();
-    const focused = candidates.find((element) => this.focusKeyFor(element) === this.focusedKey);
-    if (focused) focused.click();
-  }
-
-  clearSingleTapTimer() {
-    if (this.singleTapTimer) {
-      clearTimeout(this.singleTapTimer);
-      this.singleTapTimer = null;
-    }
-    this.singleTapToken += 1;
-  }
-
-  cancelPendingTempleTap() {
-    this.clearSingleTapTimer();
-    clearPendingTap(this.templeInputState);
-  }
-
-  scheduleSingleTap() {
-    this.clearSingleTapTimer();
-    const token = this.singleTapToken;
-    this.singleTapTimer = setTimeout(() => {
-      if (token !== this.singleTapToken) return;
-      this.singleTapTimer = null;
-      clearPendingTap(this.templeInputState);
-      this.activateFocus();
-    }, DOUBLE_TAP_WINDOW_MS);
-  }
-
-  applyTempleIntent(intent) {
-    if (this.spatialMode) {
+    const intent = templeIntent({ code }, 'down', this.templeInputState, now);
+    if (!intent || intent.type === 'consume') return;
+    if (this.isGazeControlActive()) {
       if (intent.type === 'back') {
-        this.cancelPendingTempleTap();
         this.goBack();
-      } else if (intent.type === 'tap' && intent.sequence === 'double') {
-        this.cancelPendingTempleTap();
-        this.goBack();
+      } else {
+        this.showToast('当前为视线控制模式：请移动视线瞄准目标停留确认。');
       }
       return;
     }
@@ -1010,12 +530,7 @@ class DemoPreview {
       this.moveFocus(1);
       return;
     }
-    if (intent.type === 'back') {
-      this.cancelPendingTempleTap();
-      this.goBack();
-      return;
-    }
-    if (intent.type === 'tap' && intent.sequence === 'double') {
+    if (intent.type === 'back' || (intent.type === 'tap' && intent.sequence === 'double')) {
       this.cancelPendingTempleTap();
       this.goBack();
       return;
@@ -1025,468 +540,1313 @@ class DemoPreview {
     }
   }
 
-  handleTempleKey(phase, event) {
-    const intent = templeIntent(
-      event,
-      phase,
-      this.templeInputState,
-      Date.now(),
-    );
-    if (!intent) return;
-    event.preventDefault();
-    if (intent.type !== 'consume') this.applyTempleIntent(intent);
+  clearSingleTapTimer() {
+    clearTimeout(this.singleTapTimer);
+    this.singleTapTimer = null;
+    this.singleTapToken += 1;
   }
 
-  handlePreviewNod(event) {
-    if (!this.spatialMode || event.code !== 'KeyN' || event.repeat) return;
-    event.preventDefault();
-    this.activateFocus();
+  cancelPendingTempleTap() {
+    this.clearSingleTapTimer();
+    this.pendingTapTargetId = '';
+    clearPendingTap(this.templeInputState);
   }
 
-  handleSpatialPreviewKey(event) {
-    if (!this.spatialMode) return;
-    if (event.code === 'ArrowLeft') {
-      event.preventDefault();
-      this.moveFocus(-1);
-    } else if (event.code === 'ArrowRight') {
-      event.preventDefault();
-      this.moveFocus(1);
+  scheduleSingleTap() {
+    this.clearSingleTapTimer();
+    const token = this.singleTapToken;
+    this.pendingTapTargetId = this.focusTargetId || '';
+    const screenAtTap = this.ui.screen;
+    this.singleTapTimer = setTimeout(() => {
+      if (token !== this.singleTapToken) return;
+      this.singleTapTimer = null;
+      const targetId = this.pendingTapTargetId;
+      this.pendingTapTargetId = '';
+      clearPendingTap(this.templeInputState);
+      if (this.ui.screen !== screenAtTap) return;
+      this.activateFocusedTarget(targetId);
+    }, DOUBLE_TAP_WINDOW_MS);
+  }
+
+  focusContextKey(screen = this.ui.screen) {
+    if (screen === 'planet') return `planet:${this.ui.selectedPlanetId || ''}`;
+    if (screen === 'mail-detail') return `mail-detail:${this.ui.activeEventId || ''}`;
+    if (screen === 'starfield') return `starfield:${normalizeSectorIndex(this.ui.starfieldSector)}`;
+    return screen || 'boot';
+  }
+
+  getFocusActions() {
+    return {
+      continueFromMenu: () => this.continueFromMenu(),
+      toggleControlMode: () => this.toggleControlMode(),
+      cycleTtsMode: () => this.cycleTtsMode(),
+      toggleColonyUpkeep: () => this.toggleColonyUpkeep(),
+      requestReset: () => this.requestReset(),
+      requestExit: () => this.requestExit(),
+      startColony: ({ planetId }) => this.startColony(planetId),
+      goBridgeZone: ({ zone }) => this.goBridgeZone(zone),
+      goMenu: () => this.goMenu(),
+      goStarfield: () => this.goStarfield(),
+      selectStarfieldSector: ({ sector }) => this.selectStarfieldSector(sector),
+      goMail: () => this.goMail(),
+      goTravel: () => this.goTravel(),
+      goTrade: () => this.goTrade(),
+      goBack: () => this.goBack(),
+      openPlanet: ({ planetId }) => this.openPlanet(planetId),
+      prepareExpedition: ({ planetId }) => this.prepareExpedition(planetId),
+      openColonize: () => this.openColonize(),
+      confirmColonize: () => this.confirmColonize(),
+      returnColony: () => this.returnColony(),
+      buildFleet: () => this.buildFleet(),
+      repairFleet: () => this.repairFleet(),
+      openMailEvent: ({ eventId }) => this.openMailEvent(eventId),
+      selectMailOption: ({ optionIndex }) => this.selectMailOption(optionIndex),
+      toggleReadActiveMail: () => this.toggleReadActiveMail(),
+      triggerVoiceListen: () => this.triggerVoiceListen(),
+      tradeOffer: ({ offerId }) => this.tradeOffer(offerId),
+      adjustInvestment: ({ delta }) => this.adjustInvestment(delta),
+      confirmExpedition: () => this.confirmExpedition(),
+      finishResult: () => this.finishResult(),
+    };
+  }
+
+  getFocusTargets() {
+    return buildFocusTargets(this.ui.screen, this.game, this.ui, this.getFocusActions());
+  }
+
+  resolveFocus(screen = this.ui.screen) {
+    const targets = this.getFocusTargets();
+    const contextKey = this.focusContextKey(screen);
+    const contextChanged = contextKey !== this.lastFocusContextKey;
+    let index = findFocusIndex(targets, this.focusTargetId);
+
+    if (contextChanged) {
+      this.cancelPendingTempleTap();
+      index = findDefaultFocusIndex(targets);
+    } else if (index < 0) {
+      index = findDefaultFocusIndex(targets);
     }
+
+    this.lastFocusContextKey = contextKey;
+    this.focusIndex = index;
+    const target = index >= 0 ? targets[index] : null;
+    this.focusTargetId = target ? target.id : '';
+    return { targets, target, index };
   }
 
-  handleClick(event) {
-    const dofCard = event.target.closest('[data-dof-offset]');
-    if (dofCard) {
-      const offset = Number(dofCard.dataset.dofOffset || 0);
-      if (offset === 0) this.activateFocus();
-      else this.moveFocus(offset);
+  moveFocus(delta) {
+    const focus = this.resolveFocus();
+    if (!focus.targets.length) return;
+    const nextIndex = focus.index < 0
+      ? (delta < 0 ? focus.targets.length - 1 : findDefaultFocusIndex(focus.targets))
+      : moveFocusIndex(focus.index, focus.targets.length, delta);
+    const nextTarget = focus.targets[nextIndex];
+    this.focusIndex = nextIndex;
+    this.focusTargetId = nextTarget.id;
+    this.render();
+  }
+
+  activateTargetById(targetId, options = {}) {
+    const now = Date.now();
+    if (!options.fromGaze && now - this.lastActionExecutedAt < 220) return false;
+    const targets = this.getFocusTargets();
+    const matched = targets.find((target) => target.id === targetId);
+    if (!matched) return false;
+    this.lastActionExecutedAt = now;
+    const outcome = matched.run();
+    return outcome === false ? false : true;
+  }
+
+  activateFocusedTarget(preferredId = '') {
+    if (preferredId && this.activateTargetById(preferredId)) return;
+    const focus = this.resolveFocus();
+    if (!focus.target) return;
+    this.lastActionExecutedAt = Date.now();
+    focus.target.run();
+  }
+
+  showToast(text) {
+    clearTimeout(this.toastTimer);
+    this.ui.toastText = text;
+    this.ui.toastVisible = true;
+    if (this.ui.screen === 'boot' || this.ui.screen === 'battle') {
+      elements.toast.textContent = text;
+      elements.toast.hidden = false;
+    } else {
+      elements.toast.hidden = true;
+      this.render();
+    }
+    this.toastTimer = setTimeout(() => {
+      this.ui.toastVisible = false;
+      elements.toast.hidden = true;
+      this.toastTimer = null;
+      if (this.ui.screen !== 'boot' && this.ui.screen !== 'battle') {
+        this.render();
+      }
+    }, 2400);
+  }
+
+  persist() {
+    Game.persistState(this.game, this.storage);
+  }
+
+  autoHarvest(now = Date.now()) {
+    if (!this.game.started || !Game.getClaimWindow(this.game, now).ready) {
+      return { ok: false };
+    }
+    const result = Game.claimAll(this.game, now);
+    if (result.ok) {
+      this.game = result.state;
+      if (result.maintenanceShortage && !this.ui.ttsSpeaking) {
+        this.tts.speakMaintenanceOverdue(now);
+      }
+    }
+    return result;
+  }
+
+  syncCutsceneRuntime(vm) {
+    const screen = this.ui.screen;
+    const width = vm?.viewportWidth || Math.max(240, this.viewport.width - 24);
+    if (screen === 'travel' && this.game?.fleet?.expedition) {
+      const expedition = this.game.fleet.expedition;
+      const total = Math.max(1000, expedition.arrivedAt - expedition.startedAt);
+      if (!this.cutscene.active) {
+        this.cutscene.start({
+          mode: 'travel',
+          width,
+          height: 152,
+          startedAt: expedition.startedAt,
+          durationMs: total,
+          getContext: () => elements.viewport.querySelector('#travelCanvas')?.getContext('2d') || null,
+          getMeta: () => {
+            const exp = this.game?.fleet?.expedition;
+            if (!exp) return { progressRatio: 1 };
+            const span = Math.max(1000, exp.arrivedAt - exp.startedAt);
+            return {
+              progressRatio: Math.max(0, Math.min(1, (Date.now() - exp.startedAt) / span)),
+            };
+          },
+        });
+      }
       return;
     }
-    const button = event.target.closest('[data-action]');
-    if (!button) return;
-    this.focusedKey = this.focusKeyFor(button);
-    const action = button.dataset.action;
-    const dataset = button.dataset;
-    if (action === 'page' || action === 'page-delta') {
-      this.focusedKey = '';
-      this.focusContext = '';
+
+    if (screen === 'battle' && this.ui.selectedResult) {
+      if (!this.cutscene.active) {
+        const result = this.ui.selectedResult;
+        const isColonize = result.kind === 'colonize';
+        const targetDef = PLANET_BY_ID[result.targetId];
+        this.cutscene.start({
+          mode: isColonize ? 'colonize' : 'battle',
+          width,
+          height: 224,
+          startedAt: Date.now(),
+          durationMs: isColonize ? 3600 : 4200,
+          getContext: () => elements.viewport.querySelector('#battleCanvas')?.getContext('2d') || null,
+          meta: {
+            won: Boolean(result.won),
+            cgType: result.cgType,
+            originOwner: targetDef?.originOwner || 'starCore',
+          },
+        });
+      }
+      return;
     }
 
-    if (action === 'menu-continue') return this.continueFromMenu();
-    if (action === 'menu-colony-upkeep') return this.toggleColonyUpkeep();
-    if (action === 'menu-restart') return this.reset();
-    if (action === 'menu-exit') return this.requestExit();
-    if (action === 'start') return this.start(dataset.planet);
-    if (action === 'map') return this.openMap();
-    if (action === 'overview') return this.openOverview();
-    if (action === 'fleet') return this.setScreen('fleet');
-    if (action === 'mail') return this.setScreen('mail');
-    if (action === 'build') return this.build();
-    if (action === 'repair') return this.repair();
-    if (action === 'page') return this.setPage(Number(dataset.page));
-    if (action === 'page-delta') return this.setPage(this.mapPage + Number(dataset.delta));
-    if (action === 'open-planet') return this.openPlanet(dataset.planet);
-    if (action === 'planet') return this.setScreen('planet');
-    if (action === 'open-colonize') return this.openColonize();
-    if (action === 'confirm-colonize') return this.confirmColonize();
-    if (action === 'prepare-expedition') return this.prepareExpedition();
-    if (action === 'adjust') return this.adjustInvestment(Number(dataset.delta));
-    if (action === 'preset') return this.setPreset(dataset.mode);
-    if (action === 'confirm-expedition') return this.startExpedition();
-    if (action === 'trade') return this.setScreen('trade');
-    if (action === 'trade-offer') return this.trade(dataset.offer);
-    if (action === 'open-mail') return this.openMail(dataset.event);
-    if (action === 'select-option') return this.selectOption(Number(dataset.option));
-    if (action === 'return-colony') return this.returnColony();
-    if (action === 'reset') return this.reset();
-    if (action === 'finish-result') return this.finishResult();
+    this.cutscene.stop();
   }
 
-  setScreen(screen) {
-    if (screen === 'overview' && this.autoHarvest(Date.now()).ok) {
-      Game.persistState(this.game, this.storage);
-    }
-    this.screen = screen;
-    this.returnArmed = false;
-    this.resetArmed = false;
+  setScreen(screen, direction = 'forward') {
+    if (screen !== 'mail-detail') this.tts.stopLongPlayback();
+    if (screen !== 'travel' && screen !== 'battle') this.cutscene.stop();
+    if (isBridgeZone(screen) && this.autoHarvest(Date.now()).ok) this.persist();
+    if (isBridgeZone(screen)) this.resumeScreen = screen;
+    this.notifyGazeTransition();
+    this.ui.screen = screen;
+    this.ui.transitionClass = direction === 'back' ? 'slide-in-left' : 'slide-in-right';
+    this.ui.returnArmed = false;
+    this.ui.resetArmed = false;
     this.render();
   }
 
   continueFromMenu() {
-    this.screen = this.resumeScreen || (this.game.started ? 'overview' : 'opening');
-    if (this.screen === 'overview' && this.autoHarvest(Date.now()).ok) {
-      Game.persistState(this.game, this.storage);
+    let screen = this.resumeScreen || (this.game.started ? 'bridge-left' : 'opening');
+    if (screen === 'travel' && !this.game?.fleet?.expedition) screen = 'bridge-center';
+    if (screen === 'result' && !this.ui.selectedResult && !this.game?.lastBattleResult) screen = 'bridge-center';
+    if (isBridgeZone(screen)) {
+      this.goBridgeZone(screen);
+      return;
     }
+    if (screen === 'starfield') {
+      this.goStarfield();
+      return;
+    }
+    this.setScreen(screen, 'forward');
+  }
+
+  goMenu() {
+    if (isBridgeZone(this.ui.screen)) this.resumeScreen = this.ui.screen;
+    this.setScreen('menu', 'back');
+  }
+
+  toggleControlMode() {
+    this.cancelPendingTempleTap();
+    const current = resolveControlMode(this.game);
+    const next = current === 'gaze' ? 'temple' : 'gaze';
+    this.game = Game.setControlMode(this.game, next);
+    this.persist();
+    this.syncControlModeRuntime();
     this.render();
+    this.showToast(next === 'gaze'
+      ? '已切换为视线控制：移动视线瞄准目标停留一圈确认。'
+      : '已切换为镜腿操控：全程由镜腿上下滑与单击操作。');
+  }
+
+  cycleTtsMode() {
+    const next = Game.cycleTtsMode(this.game.settings.ttsMode);
+    this.game = Game.setTtsMode(this.game, next);
+    if (next === 'off') this.tts.stopLongPlayback();
+    this.persist();
+    this.render();
+    this.showToast(`语音播报已切换为：${TTS_MODE_LABELS[next]}。`);
   }
 
   toggleColonyUpkeep() {
     const enabled = !this.game.settings.colonyUpkeepEnabled;
     this.game = Game.setColonyUpkeepEnabled(this.game, enabled);
-    Game.persistState(this.game, this.storage);
+    this.persist();
     this.render();
-    this.showToast(enabled
-      ? '殖民地日常维持已开启。稳定度越低，消耗越高。'
-      : '殖民地日常维持已关闭。');
+    this.showToast(enabled ? '殖民地维持已开启。' : '殖民地维持已关闭。');
   }
 
-  openOverview() {
-    if (this.screen === 'result') return this.finishResult();
-    this.screen = this.game.started ? 'overview' : 'opening';
-    if (this.screen === 'overview' && this.autoHarvest(Date.now()).ok) {
-      Game.persistState(this.game, this.storage);
-    }
-    this.render();
-  }
-
-  start(planetId) {
+  startColony(planetId) {
     const result = Game.startGame(this.game, planetId, Date.now());
-    if (!result.ok) return this.showToast(result.message);
+    if (!result.ok) {
+      this.showToast(result.message);
+      return;
+    }
     this.game = result.state;
     this.autoHarvest(Date.now());
-    Game.persistState(this.game, this.storage);
-    this.screen = 'overview';
-    this.resumeScreen = 'overview';
-    this.render();
+    this.persist();
+    this.resumeScreen = 'bridge-left';
+    this.setScreen('bridge-left', 'forward');
     this.showToast(result.message);
   }
 
-  autoHarvest(now = Date.now()) {
-    if (!this.game || !this.game.started) return { ok: false, state: this.game };
-    if (!Game.getClaimWindow(this.game, now).ready) {
-      return { ok: false, state: this.game };
+  goBridgeZone(zone) {
+    if (zone === 'menu') {
+      this.goMenu();
+      return;
     }
-    const result = Game.claimAll(this.game, now);
-    if (result.ok) this.game = result.state;
-    return result;
+    if (!this.game.started) {
+      this.setScreen('opening', 'forward');
+      return;
+    }
+    const normalized = normalizeBridgeZone(zone, 'bridge-left');
+    this.focusTargetId = '';
+    this.lastFocusContextKey = '';
+    this.setScreen(normalized, isBridgeZone(this.ui.screen) ? 'forward' : 'back');
   }
 
-  build() {
-    const result = Game.buildShips(this.game);
-    if (!result.ok) return this.showToast(result.message);
-    this.game = result.state;
-    Game.persistState(this.game, this.storage);
-    this.render();
-    this.showToast(result.message);
-  }
-
-  repair() {
-    const result = Game.repairShips(this.game);
-    if (!result.ok) return this.showToast(result.message);
-    this.game = result.state;
-    Game.persistState(this.game, this.storage);
-    this.render();
-    this.showToast(result.message);
-  }
-
-  openMap() {
-    if (!this.game.started) return this.showToast('先选择第一颗殖民地。');
-    this.screen = 'map';
+  selectStarfieldSector(sector) {
+    const next = normalizeSectorIndex(sector);
+    if (next === this.ui.starfieldSector && this.ui.screen === 'starfield') return;
+    this.notifyGazeTransition();
+    this.focusTargetId = '';
+    this.lastFocusContextKey = '';
+    this.ui.starfieldSector = next;
+    this.ui.focusedPlanetId = '';
     this.render();
   }
 
-  setPage(page) {
-    this.mapPage = clamp(page, 1, 4);
-    this.screen = 'map';
-    this.render();
+  goStarfield(planetId = '') {
+    if (!this.game.started) {
+      this.showToast('先选择第一颗殖民地。');
+      return;
+    }
+    const anchor = PLANET_BY_ID[planetId]
+      || (this.ui.screen === 'planet' ? PLANET_BY_ID[this.ui.selectedPlanetId] : null)
+      || nextRecommendedPlanet(this.game, PLANETS)
+      || PLANETS[0];
+    this.ui.starfieldSector = planetSectorIndex(anchor.id);
+    this.ui.focusedPlanetId = anchor.id;
+    this.lastFocusContextKey = '';
+    this.focusTargetId = `star-planet-${anchor.id}`;
+    this.setScreen('starfield', this.ui.screen === 'planet' ? 'back' : 'forward');
   }
 
   openPlanet(planetId) {
     if (!PLANET_BY_ID[planetId]) return;
-    this.selectedPlanetId = planetId;
-    this.mapPage = PLANET_BY_ID[planetId].page;
-    this.returnArmed = false;
-    this.screen = 'planet';
-    this.render();
-  }
-
-  prepareExpedition() {
-    const planet = PLANET_BY_ID[this.selectedPlanetId];
-    if (!planet || !planet.hostile) return;
-    this.investment = Math.min(planet.recommended, Game.getMaxInvestment(this.game));
-    this.screen = 'expedition';
-    this.render();
+    this.ui.selectedPlanetId = planetId;
+    this.setScreen('planet', 'forward');
   }
 
   openColonize() {
-    const planet = PLANET_BY_ID[this.selectedPlanetId];
-    if (!planet || planet.originOwner !== 'unowned') {
-      return this.showToast('该行星不需要殖民。');
-    }
-    this.screen = 'colonize';
-    this.render();
+    const planet = PLANET_BY_ID[this.ui.selectedPlanetId];
+    if (!planet || planet.originOwner !== 'unowned') return;
+    this.ui.colonizeTarget = { id: planet.id, name: planet.name };
+    this.setScreen('colonize', 'forward');
   }
 
   confirmColonize() {
-    const result = Game.colonizePlanet(this.game, this.selectedPlanetId, Date.now());
-    if (!result.ok) return this.showToast(result.message);
-    this.game = result.state;
-    Game.persistState(this.game, this.storage);
-    this.screen = 'planet';
-    this.render();
-    this.showToast(result.message);
-  }
-
-  adjustInvestment(delta) {
-    const max = Game.getMaxInvestment(this.game);
-    const next = clamp(this.investment + delta, 0, max);
-    if (next === this.investment) {
-      this.showToast(delta < 0 ? '已达到最低投入。' : '已达到可用舰船上限。');
+    if (!this.ui.colonizeTarget) return;
+    const targetId = this.ui.colonizeTarget.id;
+    const result = Game.colonizePlanet(this.game, targetId, Date.now());
+    if (!result.ok) {
+      this.showToast(result.message);
       return;
     }
-    this.investment = next;
-    this.screen = 'expedition';
-    this.render();
-  }
-
-  setPreset(mode) {
-    const planet = PLANET_BY_ID[this.selectedPlanetId];
-    const max = Game.getMaxInvestment(this.game);
-    let value = planet.recommended;
-    if (mode === 'half') value = Math.ceil(planet.recommended * 0.5);
-    if (mode === 'max') value = max;
-    this.investment = clamp(value, 0, max);
-    this.render();
-  }
-
-  startExpedition() {
-    if (this.investment <= 0) return this.showToast('请至少投入 10 艘舰船。');
-    const result = Game.startExpedition(this.game, this.selectedPlanetId, this.investment, Date.now());
-    if (!result.ok) return this.showToast(result.message);
     this.game = result.state;
-    Game.persistState(this.game, this.storage);
-    this.screen = 'travel';
-    this.render();
-    this.showToast(result.message);
+    this.persist();
+    this.ui.colonizeTarget = null;
+    this.ui.selectedPlanetId = targetId;
+    this.ui.selectedResult = result.result;
+    this.showColonizeCutscene();
   }
 
-  trade(offerId) {
-    const result = Game.tradeResources(this.game, offerId);
-    if (!result.ok) return this.showToast(result.message);
-    this.game = result.state;
-    Game.persistState(this.game, this.storage);
-    this.render();
-    this.showToast(result.message);
-  }
-
-  openMail(eventId) {
-    this.activeEventId = eventId;
-    this.selectedOptionIndex = -1;
-    this.screen = 'mail-detail';
-    this.focusedKey = '';
-    this.focusContext = '';
-    this.render();
-  }
-
-  selectOption(index) {
-    const result = Game.chooseEvent(this.game, this.activeEventId, index, Date.now());
-    if (!result.ok) return this.showToast(result.message);
-    this.game = result.state;
-    Game.persistState(this.game, this.storage);
-    this.screen = 'mail';
-    this.activeEventId = '';
-    this.selectedOptionIndex = -1;
-    this.render();
-    this.showToast(result.message);
+  showColonizeCutscene() {
+    if (!this.ui.selectedResult) return;
+    this.tts.stopLongPlayback();
+    this.cutscene.stop();
+    clearTimeout(this.battleTimer);
+    const result = this.ui.selectedResult;
+    this.ui.battleKind = 'colonize';
+    this.ui.battleStageClass = result.cgType;
+    this.ui.battleSignal = result.won ? 'COLONY DEPLOY · 殖民船轨道着陆中' : 'COLONY ABORT · 强行着陆失稳';
+    this.ui.battleTargetName = result.targetName;
+    this.ui.battleTitle = result.title;
+    this.ui.battleSubtitle = result.won
+      ? `${result.targetName} · 投入 ${result.investment} 舰转化殖民设施`
+      : `${result.targetName} · 强行着陆折损 ${result.lostShips} 舰`;
+    this.setScreen('battle', 'forward');
+    this.battleTimer = setTimeout(() => {
+      this.cutscene.stop();
+      this.resumeScreen = 'bridge-center';
+      this.setScreen('result', 'forward');
+      this.tts.speakImmediate(0, formatBattleResultTts(result, Boolean(this.game.completedAt)));
+    }, 3600);
   }
 
   returnColony() {
-    if (!this.returnArmed) {
-      this.returnArmed = true;
+    if (!this.ui.returnArmed) {
+      this.ui.returnArmed = true;
       this.render();
       this.showToast('再次确认：归还后停止该行星产出。');
       return;
     }
-    const result = Game.returnColony(this.game, this.selectedPlanetId);
-    if (!result.ok) return this.showToast(result.message);
+    const result = Game.returnColony(this.game, this.ui.selectedPlanetId);
+    if (!result.ok) {
+      this.showToast(result.message);
+      return;
+    }
     this.game = result.state;
-    Game.persistState(this.game, this.storage);
-    this.returnArmed = false;
+    this.persist();
+    this.ui.returnArmed = false;
     this.render();
     this.showToast(result.message);
   }
 
-  reset() {
-    if (!this.resetArmed) {
-      this.resetArmed = true;
+  prepareExpedition(planetId = this.ui.selectedPlanetId) {
+    const planet = PLANET_BY_ID[planetId];
+    if (!planet || !planet.hostile) return;
+    const max = Game.getMaxInvestment(this.game);
+    this.ui.selectedPlanetId = planet.id;
+    this.ui.expeditionTarget = { id: planet.id, name: planet.name };
+    this.ui.investment = Math.min(planet.recommended, max);
+    this.setScreen('expedition', 'forward');
+  }
+
+  adjustInvestment(delta) {
+    const max = Game.getMaxInvestment(this.game);
+    const next = Game.adjustExpeditionInvestment(this.ui.investment, delta, max);
+    if (next === this.ui.investment) {
+      this.showToast(delta < 0 ? '已达到最低投入。' : '已达到可用舰船上限。');
+      return;
+    }
+    this.ui.investment = next;
+    this.render();
+  }
+
+  confirmExpedition() {
+    if (!this.ui.expeditionTarget || this.ui.investment <= 0) {
+      this.showToast('请至少投入 1 艘舰船。');
+      return;
+    }
+    const result = Game.startExpedition(this.game, this.ui.expeditionTarget.id, this.ui.investment, Date.now());
+    if (!result.ok) {
+      this.showToast(result.message);
+      return;
+    }
+    this.game = result.state;
+    this.persist();
+    this.ui.travelData = buildTravelData(this.game, result.expedition, Date.now());
+    this.resumeScreen = 'travel';
+    this.setScreen('travel', 'forward');
+    this.showToast(result.message);
+    this.tts.speakImmediate(0, formatExpeditionDepartureTts(this.ui.expeditionTarget.name, result.expedition.durationSeconds));
+  }
+
+  showBattle() {
+    if (!this.ui.selectedResult) return;
+    this.tts.stopLongPlayback();
+    this.cutscene.stop();
+    clearTimeout(this.battleTimer);
+    const result = this.ui.selectedResult;
+    this.ui.battleKind = 'battle';
+    this.ui.battleStageClass = result.cgType;
+    this.ui.battleSignal = 'FLEET CONTACT · 轨道交火中';
+    this.ui.battleTargetName = result.targetName;
+    this.ui.battleTitle = result.title;
+    this.ui.battleSubtitle = `${result.targetName} · 投入 ${result.investment} / 战损 ${result.lostShips}`;
+    this.setScreen('battle', 'forward');
+    this.battleTimer = setTimeout(() => {
+      this.cutscene.stop();
+      this.resumeScreen = 'bridge-center';
+      this.setScreen('result', 'forward');
+      this.tts.speakImmediate(0, formatBattleResultTts(result, Boolean(this.game.completedAt)));
+    }, 4200);
+  }
+
+  finishResult() {
+    this.cutscene.stop();
+    if (this.game.lastBattleResult) {
+      this.game = Game.acknowledgeBattleResult(this.game);
+      this.persist();
+    }
+    const finished = this.ui.selectedResult;
+    this.ui.selectedResult = null;
+    this.resumeScreen = 'bridge-center';
+    if (finished && finished.kind === 'colonize' && finished.targetId && PLANET_BY_ID[finished.targetId]) {
+      this.ui.selectedPlanetId = finished.targetId;
+      this.setScreen('planet', 'back');
+      return;
+    }
+    this.goBridgeZone('bridge-center');
+  }
+
+  goMail() {
+    this.ui.activeEventId = '';
+    this.setScreen('mail', 'forward');
+  }
+
+  openMailEvent(eventId) {
+    const mail = this.game.pendingEvents.find((item) => item.id === eventId);
+    if (!mail) return;
+    this.tts.stopLongPlayback();
+    this.ui.activeEventId = eventId;
+    this.ui.activeEvent = mail;
+    this.ui.selectedOptionIndex = -1;
+    this.setScreen('mail-detail', 'forward');
+    if (this.game.settings.ttsMode === 'full' && mail.ttsText) {
+      this.tts.speakInterruptible(mail.ttsText, { voice: mail.voice, manual: false });
+    }
+  }
+
+  selectMailOption(index, options = {}) {
+    const activeEvent = this.game.pendingEvents.find((item) => item.id === this.ui.activeEventId);
+    if (!activeEvent || !activeEvent.options[index]) return;
+    const chosen = activeEvent.options[index];
+    this.tts.stopLongPlayback();
+    const result = Game.chooseEvent(this.game, activeEvent.id, index, Date.now());
+    if (!result.ok) {
+      this.showToast(result.message);
+      return;
+    }
+    this.game = result.state;
+    this.persist();
+    this.ui.activeEventId = '';
+    this.ui.activeEvent = null;
+    this.setScreen('mail', 'back');
+    this.showToast(result.message);
+    if (options.fromVoiceCommand) {
+      this.tts.speakImmediate(2, `已执行${chosen.label}。`, { fromVoiceCommand: true });
+    }
+  }
+
+  toggleReadActiveMail() {
+    if (this.ui.ttsSpeaking) {
+      this.tts.stopLongPlayback();
+      this.showToast('已停止朗读。');
+      return;
+    }
+    if (this.game.settings.ttsMode === 'off') {
+      this.showToast('语音播报已关闭。');
+      return;
+    }
+    const mail = this.game.pendingEvents.find((item) => item.id === this.ui.activeEventId);
+    if (!mail) return;
+    this.tts.speakInterruptible(mail.ttsText || mail.body, { voice: mail.voice, manual: true });
+  }
+
+  goTravel() {
+    if (!this.game.fleet.expedition) return;
+    this.ui.travelData = buildTravelData(this.game, this.game.fleet.expedition, Date.now());
+    this.setScreen('travel', 'forward');
+  }
+
+  goTrade() {
+    this.setScreen('trade', 'forward');
+  }
+
+  tradeOffer(offerId) {
+    const result = Game.tradeResources(this.game, offerId);
+    if (!result.ok) {
+      this.showToast(result.message);
+      return;
+    }
+    this.game = result.state;
+    this.persist();
+    this.render();
+    this.showToast(result.message);
+  }
+
+  buildFleet(options = {}) {
+    const result = Game.buildShips(this.game);
+    if (!result.ok) {
+      this.showToast(result.message);
+      return false;
+    }
+    this.game = result.state;
+    this.persist();
+    this.render();
+    this.showToast(result.message);
+    this.tts.speakImmediate(2, '已建造二十艘舰船。', { fromVoiceCommand: Boolean(options.fromVoiceCommand) });
+    return true;
+  }
+
+  repairFleet(options = {}) {
+    const result = Game.repairShips(this.game);
+    if (!result.ok) {
+      this.showToast(result.message);
+      return false;
+    }
+    this.game = result.state;
+    this.persist();
+    this.render();
+    this.showToast(result.message);
+    this.tts.speakImmediate(2, `已维修${result.repaired}艘舰船。`, { fromVoiceCommand: Boolean(options.fromVoiceCommand) });
+    return true;
+  }
+
+  triggerVoiceListen() {
+    if (this.voiceListen.listening) {
+      this.voiceListen.stop();
+      this.showToast('已停止语音聆听。');
+      return;
+    }
+    this.tts.stopLongPlayback();
+    if (this.voiceListen.start()) {
+      this.showToast('请说出指令（最长 6 秒）...');
+    }
+  }
+
+  requestReset() {
+    if (!this.ui.resetArmed) {
+      this.ui.resetArmed = true;
       this.render();
       this.showToast('再次确认：将清空当前存档。');
       return;
     }
     Game.resetSavedState(this.storage);
     this.game = Game.createDefaultState(Date.now());
-    this.screen = 'opening';
+    this.ui.selectedResult = null;
+    this.ui.resetArmed = false;
     this.resumeScreen = 'opening';
-    this.mapPage = 1;
-    this.resetArmed = false;
-    this.render();
+    this.setScreen('opening', 'forward');
+    this.syncControlModeRuntime();
     this.showToast('存档已重置。');
   }
 
   requestExit() {
-    if (!Game.persistState(this.game, this.storage).ok) {
-      this.showToast('存档写入失败，无法安全退出。');
-      return;
-    }
-    window.close();
-  }
-
-  showBattle() {
-    clearTimeout(this.battleTimer);
-    this.screen = 'battle';
-    this.render();
-    this.battleTimer = setTimeout(() => this.openResult(), 4200);
-  }
-
-  openResult() {
-    clearTimeout(this.battleTimer);
-    this.screen = 'result';
-    this.render();
-  }
-
-  finishResult() {
-    if (this.game.lastBattleResult) {
-      this.game = Game.acknowledgeBattleResult(this.game);
-      Game.persistState(this.game, this.storage);
-    }
-    this.result = null;
-    this.screen = 'overview';
-    this.resumeScreen = 'overview';
-    if (this.autoHarvest(Date.now()).ok) {
-      Game.persistState(this.game, this.storage);
-    }
-    this.render();
+    this.persist();
+    this.showToast('浏览器预览模式不支持直接退出窗口。');
   }
 
   goBack() {
-    if (this.screen === 'menu' || this.screen === 'boot') {
-    } else if (this.screen === 'mail-detail') {
-      this.activeEventId = '';
-      this.selectedOptionIndex = -1;
-      this.setScreen('mail');
-    } else if (this.screen === 'planet') {
-      this.setScreen('map');
-    } else if (this.screen === 'expedition') {
-      this.setScreen('planet');
-    } else if (this.screen === 'colonize') {
-      this.setScreen('planet');
-    } else if (this.screen === 'battle') {
-      this.openResult();
-    } else if (this.screen === 'result') {
+    const screen = this.ui.screen;
+    if (screen === 'boot' || screen === 'menu' || screen === 'battle') return;
+    this.tts.stopLongPlayback();
+    if (screen === 'mail-detail') {
+      this.ui.activeEventId = '';
+      this.setScreen('mail', 'back');
+      return;
+    }
+    if (screen === 'mail') {
+      this.goBridgeZone('bridge-left');
+      return;
+    }
+    if (screen === 'planet') {
+      this.goStarfield(this.ui.selectedPlanetId);
+      return;
+    }
+    if (screen === 'colonize' || screen === 'expedition') {
+      this.setScreen('planet', 'back');
+      return;
+    }
+    if (screen === 'starfield' || screen === 'travel') {
+      this.goBridgeZone('bridge-center');
+      return;
+    }
+    if (screen === 'trade') {
+      this.goBridgeZone('bridge-right');
+      return;
+    }
+    if (screen === 'result') {
       this.finishResult();
-    } else if (this.screen === 'overview' || this.screen === 'opening') {
-      this.screen = 'menu';
-      this.render();
-    } else if (this.screen === 'map') {
-      this.openOverview();
-    } else if (this.screen === 'trade') {
-      this.setScreen('fleet');
-    } else {
-      this.openOverview();
+      return;
+    }
+    if (isBridgeZone(screen) || screen === 'opening') {
+      this.goMenu();
+      return;
+    }
+    this.goBridgeZone('bridge-left');
+  }
+
+  executeVoiceCommand(text) {
+    const cmd = parseVoiceCommand(text, {
+      screen: this.ui.screen,
+      activeEvent: this.game.pendingEvents.find((item) => item.id === this.ui.activeEventId) || null,
+    });
+    if (!cmd || cmd.type === 'blocked-battle') return false;
+    if (cmd.type === 'tts-stop') { this.tts.stopLongPlayback(); return true; }
+    if (cmd.type === 'tts-read') { this.toggleReadActiveMail(); return true; }
+    if (cmd.type === 'mail-option') { this.selectMailOption(cmd.optionIndex, { fromVoiceCommand: true }); return true; }
+    if (cmd.type === 'confirm-expedition') { this.confirmExpedition(); return true; }
+    if (cmd.type === 'maximize-investment') { this.ui.investment = Game.getMaxInvestment(this.game); this.render(); return true; }
+    if (cmd.type === 'adjust-investment') { this.adjustInvestment(cmd.delta); return true; }
+    if (cmd.type === 'attack-planet') { this.prepareExpedition(cmd.planetId); return true; }
+    if (cmd.type === 'colonize-planet') { this.ui.selectedPlanetId = cmd.planetId; this.openColonize(); return true; }
+    if (cmd.type === 'aim-next') { this.goStarfield(); return true; }
+    if (cmd.type === 'aim-planet') { this.goStarfield(cmd.planetId); return true; }
+    if (cmd.type === 'build-fleet') { this.buildFleet({ fromVoiceCommand: true }); return true; }
+    if (cmd.type === 'repair-fleet') { this.repairFleet({ fromVoiceCommand: true }); return true; }
+    if (cmd.type === 'nav-starfield') { this.goStarfield(); return true; }
+    if (cmd.type === 'nav-bridge') { this.goBridgeZone(cmd.zone); return true; }
+    if (cmd.type === 'nav-trade') { this.goTrade(); return true; }
+    if (cmd.type === 'nav-mail') { this.goMail(); return true; }
+    if (cmd.type === 'nav-menu') { this.goMenu(); return true; }
+    if (cmd.type === 'recenter') { this.recenterSpatial(); return true; }
+    if (cmd.type === 'back') { this.goBack(); return true; }
+    return false;
+  }
+
+  render(now = Date.now()) {
+    const focus = this.resolveFocus(this.ui.screen);
+    const vm = buildPageViewModel(this.game, this.ui, focus, now);
+    const inv = this.ui.screen === 'expedition' && this.ui.expeditionTarget
+      ? buildInvestmentView(this.game, this.ui.expeditionTarget.id, this.ui.investment)
+      : null;
+    if (inv) {
+      this.ui.investment = inv.investment;
+      Object.assign(vm, inv);
+    }
+    this.ui.colonizeCanStart = vm.colonizeCanStart;
+    this.ui.colonizeAvailable = vm.colonizeAvailable;
+    this.ui.colonizeConfirmLabel = vm.colonizeConfirmLabel;
+    this.ui.menuStarted = vm.menuStarted;
+    this.ui.focusedPlanetId = vm.focusedPlanetId;
+
+    elements.app.className = `app-shell ${vm.isGazeControl ? 'mode-gaze' : 'mode-temple'}`;
+    if (elements.canvas) {
+      elements.canvas.className = `gaze-canvas ${vm.showGazeCanvas ? '' : 'gaze-canvas-hidden'}`;
+    }
+
+    if (elements.sensorBadge) {
+      elements.sensorBadge.textContent = vm.isGazeControl
+        ? '视线控制模式（准星停留确认）'
+        : vm.gazeFallback
+          ? '传感器失效降级（镜腿接管）'
+          : '镜腿操控模式（传感器已关闭）';
+    }
+    if (elements.simModeBtn) {
+      elements.simModeBtn.textContent = vm.controlMode === 'gaze' ? '切换为镜腿操控' : '切换为视线控制';
+    }
+    if (elements.simFallbackBtn) {
+      elements.simFallbackBtn.textContent = vm.gazeFallback ? '恢复模拟传感器' : '模拟传感器失效';
+    }
+    if (elements.simTtsBtn) {
+      elements.simTtsBtn.textContent = `TTS: ${vm.ttsModeLabel}`;
+    }
+
+    // Top chrome
+    elements.telemetry.hidden = !vm.showTicker;
+    if (vm.showTicker) {
+      elements.telemetry.innerHTML = `<span class="telemetry-copy">${escapeHtml(this.ambientTickerText)}</span>`;
+    }
+
+    elements.bridgeStrip.hidden = !vm.showBridgeTabs;
+    if (vm.showBridgeTabs) {
+      elements.bridgeStrip.innerHTML = vm.bridgeTabs.map((tab) => `
+        <button class="${tab.className}" data-action="${tab.isMenu ? 'go-menu' : 'go-bridge'}" data-zone="${tab.id}">
+          ${tab.focusId === vm.focusTargetId ? '▶ ' : ''}${escapeHtml(tab.label)}
+        </button>
+      `).join('');
+    }
+
+    elements.resources.hidden = !vm.showResources;
+    if (vm.showResources) {
+      elements.resources.innerHTML = vm.resourceItems.map((item) => `
+        <div class="resource-cell">
+          <img class="iso-icon iso-icon-sm" src="${escapeHtml(item.icon)}" alt="" />
+          <span class="resource-key">${escapeHtml(item.label)}</span>
+          <span class="${item.className}">${escapeHtml(item.value)}</span>
+        </div>
+      `).join('');
+    }
+
+    elements.control.hidden = !vm.showControlBar;
+    elements.control.className = `control-bar ${vm.reticleLocked ? 'locked' : ''} ${this.ui.toastVisible ? 'toast-mode' : ''}`;
+    if (vm.showControlBar) {
+      elements.control.innerHTML = this.ui.toastVisible
+        ? `<span class="control-toast-text">[提示] ${escapeHtml(this.ui.toastText)}</span>`
+        : `
+          <span class="control-prefix">${escapeHtml(vm.controlPrefix)}</span>
+          <span class="control-position">${escapeHtml(vm.focusPosition)}</span>
+          <span class="control-focus">${escapeHtml(vm.focusTargetLabel)}</span>
+          <span class="control-help">${escapeHtml(vm.controlHelp)}</span>
+        `;
+    }
+
+    this.renderViewport(vm);
+    this.syncCutsceneRuntime(vm);
+  }
+
+  renderViewport(vm) {
+    const f = (id) => (vm.focusTargetId === id ? 'focused' : '');
+    const p = (id) => (vm.focusTargetId === id ? '▶ ' : '');
+
+    // Bridge 3-pane track: keep DOM mounted while switching between left/center/right so CSS transition slides smoothly!
+    if (vm.isBridge) {
+      if (this.mountedKind !== 'bridge') {
+        this.mountedKind = 'bridge';
+        this.mountedSubKey = '';
+        elements.viewport.innerHTML = `
+          <div class="bridge-viewport" style="height: ${vm.viewportHeight}px;">
+            <div class="bridge-track" id="bridge-track" style="width: ${vm.bridgeTrackWidth}px; transform: translateX(${vm.bridgeTrackX}px);">
+              <div class="bridge-pane" id="bridge-pane-left" style="width: ${vm.viewportWidth}px;"></div>
+              <div class="bridge-pane" id="bridge-pane-center" style="width: ${vm.viewportWidth}px;"></div>
+              <div class="bridge-pane" id="bridge-pane-right" style="width: ${vm.viewportWidth}px;"></div>
+            </div>
+          </div>
+        `;
+      }
+      const track = elements.viewport.querySelector('#bridge-track');
+      if (track) {
+        track.style.width = `${vm.bridgeTrackWidth}px`;
+        track.style.transform = `translateX(${vm.bridgeTrackX}px)`;
+      }
+      const leftPane = elements.viewport.querySelector('#bridge-pane-left');
+      const centerPane = elements.viewport.querySelector('#bridge-pane-center');
+      const rightPane = elements.viewport.querySelector('#bridge-pane-right');
+
+      if (leftPane) {
+        leftPane.innerHTML = `
+          <div class="screen screen-fill" style="height: ${vm.viewportHeight}px;">
+            <div class="screen-head">
+              <span class="screen-title">左舷 · 殖民总览</span>
+              <span class="screen-kicker">${vm.totalOwned}/10 行星</span>
+            </div>
+            <div class="harvest-status">
+              <div class="claim-copy">
+                <span class="claim-title">行星产出自动入库</span>
+                <span class="claim-meta">${vm.totalOwned} 颗己方星 · ${escapeHtml(vm.autoHarvestStatus)}</span>
+                <span class="claim-meta">${escapeHtml(vm.colonyUpkeepLine)}</span>
+              </div>
+              <span class="claim-auto-status">自动</span>
+            </div>
+            <button class="mail-entry ${f('bridge-left-mail')}" data-action="go-mail">
+              <img class="iso-icon iso-icon-md" src="/assets/icons/iso-mail.png" alt="" />
+              <span class="mail-entry-label">${p('bridge-left-mail')}殖民邮件 · ${vm.mailPending} 封待处理</span>
+              <span class="planet-enter">${vm.focusTargetId === 'bridge-left-mail' ? '●' : '›'}</span>
+            </button>
+            <div class="bridge-next-row">
+              <span class="screen-meta bridge-next-meta">下一目标 · ${escapeHtml(vm.nextObjective)}</span>
+            </div>
+            ${vm.maintenanceWarning ? '<span class="objective-line">[!] 维持资源不足，建造与维修已锁定。</span>' : ''}
+          </div>
+        `;
+      }
+      if (centerPane) {
+        centerPane.innerHTML = `
+          <div class="screen screen-fill" style="height: ${vm.viewportHeight}px;">
+            <div class="screen-head">
+              <span class="screen-title">中枢 · 星域指挥</span>
+              <span class="screen-kicker">${vm.totalOwned}/10 行星</span>
+            </div>
+            <div class="bridge-metrics-row">
+              <div class="bridge-metric"><span class="bridge-metric-key">已占领</span><span class="bridge-metric-val">${vm.totalOwned}/10</span></div>
+              <div class="bridge-metric"><span class="bridge-metric-key">可用舰船</span><span class="bridge-metric-val">${vm.availableShips}</span></div>
+              <div class="bridge-metric"><span class="bridge-metric-key">待办邮件</span><span class="bridge-metric-val">${vm.mailPending}/3</span></div>
+            </div>
+            ${vm.hasActiveExpedition ? `
+              <div class="bridge-objective-panel">
+                <span class="bridge-objective-kicker">远征航行中 · 剩余 ${vm.travelData.secondsLeft} 秒</span>
+                <span class="bridge-objective-title">目标：${escapeHtml(vm.travelData.targetName)} (${vm.travelData.progress}%)</span>
+                <div class="travel-track"><div class="travel-progress" style="width: ${vm.travelData.progress}%;"></div></div>
+              </div>
+            ` : `
+              <div class="bridge-objective-panel">
+                <span class="bridge-objective-kicker">下一战略目标</span>
+                <span class="bridge-objective-title">${escapeHtml(vm.nextObjectiveTitle)}</span>
+                <span class="bridge-objective-meta">${escapeHtml(vm.nextObjectiveMeta)}</span>
+              </div>
+            `}
+            <button class="action-button primary bridge-hero-btn ${f('bridge-center-starfield')}" data-action="go-starfield">
+              <img class="iso-icon iso-icon-md" src="/assets/icons/iso-star.png" alt="" />
+              <span>${p('bridge-center-starfield')}[ 展开全息星域 ]</span>
+            </button>
+            <div class="bridge-center-subrow ${vm.hasActiveExpedition ? 'dual' : 'single-right'}">
+              ${vm.hasActiveExpedition ? `
+                <button class="action-button quiet bridge-sub-btn ${f('bridge-center-travel')}" data-action="go-travel">
+                  ${p('bridge-center-travel')}航行详情
+                </button>
+              ` : ''}
+              <button class="action-button quiet bridge-sub-btn ${vm.hasActiveExpedition ? '' : 'bridge-voice-btn'} ${f('bridge-voice-listen')}" data-action="voice-listen">
+                ${p('bridge-voice-listen')}${vm.voiceListening ? '聆听中...' : '语音指令'}
+              </button>
+            </div>
+          </div>
+        `;
+      }
+      if (rightPane) {
+        rightPane.innerHTML = `
+          <div class="screen screen-fill" style="height: ${vm.viewportHeight}px;">
+            <div class="screen-head">
+              <span class="screen-title">右舷 · 舰队贸易</span>
+              <span class="screen-kicker">科研 ${vm.researchValue} · 成本 ${vm.researchCostLabel}</span>
+            </div>
+            <div class="fleet-hero">
+              <img class="iso-icon iso-icon-lg" src="/assets/icons/iso-ships.png" alt="" />
+              <span class="fleet-hero-number">${vm.availableShips}</span>
+              <span class="fleet-hero-copy">总量 ${vm.totalShips} · ${escapeHtml(vm.fleetDamageLabel)}</span>
+            </div>
+            <div class="fleet-action-row-3">
+              <button class="action-button primary fleet-btn ${f('bridge-right-build')}" data-action="build">${p('bridge-right-build')}建造 20</button>
+              <button class="action-button fleet-btn ${f('bridge-right-repair')}" data-action="repair">${p('bridge-right-repair')}维修 10</button>
+              <button class="action-button quiet fleet-btn ${f('bridge-right-trade')}" data-action="go-trade">${p('bridge-right-trade')}阵营贸易</button>
+            </div>
+            <div class="fleet-meta-block">
+              <span class="fleet-cost-inline">建造：${escapeHtml(vm.buildCostLine)}</span>
+              <span class="fleet-cost-inline">维修：${escapeHtml(vm.repairCostLine)}</span>
+              <span class="fleet-cost-inline">阵营关系：${escapeHtml(vm.relationLine)}</span>
+              ${vm.maintenanceWarning ? '<span class="objective-line">[!] 维持资源不足，建造与维修已锁定。</span>' : ''}
+            </div>
+          </div>
+        `;
+      }
+      return;
+    }
+
+    // Starfield 2-sector track: fixed 2.5D perspective PNG backdrop stays permanently in-viewport for both sectors!
+    if (this.ui.screen === 'starfield') {
+      if (this.mountedKind !== 'starfield') {
+        this.mountedKind = 'starfield';
+        this.mountedSubKey = '';
+        elements.viewport.innerHTML = `
+          <div class="screen screen-fill starfield-screen ${this.ui.transitionClass}" style="height: ${vm.viewportHeight}px;">
+            <div class="starfield-nav" id="sf-nav"></div>
+            <div class="starfield-stage" style="height: ${vm.starfieldStageHeight}px;">
+              <img class="starfield-bg-img" src="/assets/hud/starfield-disc.png" alt="" style="width: ${vm.starfieldStageWidth}px; height: ${vm.starfieldStageHeight}px;" />
+              <span class="starfield-sector-code" id="sf-code"></span>
+              <div class="starfield-track" id="sf-track" style="width: ${vm.starfieldTrackWidth}px; height: ${vm.starfieldStageHeight}px; transform: translateX(${vm.starfieldTrackX}px);">
+                <div class="starfield-sector-pane" id="sf-pane-0" style="width: ${vm.starfieldStageWidth}px; height: ${vm.starfieldStageHeight}px;">
+                  <div id="sf-nodes-0"></div>
+                </div>
+                <div class="starfield-sector-pane" id="sf-pane-1" style="width: ${vm.starfieldStageWidth}px; height: ${vm.starfieldStageHeight}px;">
+                  <div id="sf-nodes-1"></div>
+                </div>
+              </div>
+            </div>
+            <div class="starfield-card" id="sf-card"></div>
+          </div>
+        `;
+      }
+      const code = elements.viewport.querySelector('#sf-code');
+      if (code) {
+        code.textContent = vm.starfieldSector === 1
+          ? 'SEC-02 · DEEP RIM // ORBITAL PROJECTION'
+          : 'SEC-01 · ELEV 30° // ORBITAL PROJECTION';
+      }
+      const nav = elements.viewport.querySelector('#sf-nav');
+      if (nav) {
+        nav.innerHTML = `
+          <button class="starfield-nav-btn ${vm.starfieldSector === 0 ? 'active' : ''} ${f('starfield-sector-0')}" data-action="starfield-sector" data-sector="0">
+            ${p('starfield-sector-0')}${escapeHtml(vm.starfieldSectorLabels[0])}
+          </button>
+          <button class="starfield-nav-btn ${vm.starfieldSector === 1 ? 'active' : ''} ${f('starfield-sector-1')}" data-action="starfield-sector" data-sector="1">
+            ${p('starfield-sector-1')}${escapeHtml(vm.starfieldSectorLabels[1])}
+          </button>
+          <button class="starfield-nav-btn quiet ${f('starfield-back')}" data-action="go-bridge" data-zone="bridge-center">
+            ${p('starfield-back')}◄ 返回舰桥
+          </button>
+        `;
+      }
+      const track = elements.viewport.querySelector('#sf-track');
+      if (track) {
+        track.style.transform = `translateX(${vm.starfieldTrackX}px)`;
+      }
+      const renderNodes = (nodes) => nodes.map((node) => `
+        <div class="${node.nodeClass}" style="${node.boxStyle}" data-action="open-planet" data-planet-id="${node.id}">
+          <div class="star-node-top">
+            <img class="star-holo-icon" src="${escapeHtml(node.holoIcon)}" alt="" />
+            <span class="star-glyph">${escapeHtml(node.shortTag)}</span>
+          </div>
+          <span class="star-name">${escapeHtml(node.name)}</span>
+        </div>
+      `).join('');
+      const nodes0 = elements.viewport.querySelector('#sf-nodes-0');
+      const nodes1 = elements.viewport.querySelector('#sf-nodes-1');
+      if (nodes0) nodes0.innerHTML = renderNodes(vm.starfieldInnerNodes);
+      if (nodes1) nodes1.innerHTML = renderNodes(vm.starfieldOuterNodes);
+
+      const card = elements.viewport.querySelector('#sf-card');
+      if (card) {
+        card.className = `starfield-card ${vm.focusedPlanetId ? 'locked' : ''}`;
+        card.innerHTML = `<span class="starfield-card-text">${escapeHtml(vm.starfieldTargetCard)}</span>`;
+      }
+      return;
+    }
+
+    const screen = this.ui.screen;
+    const subKey = `${screen}:${this.ui.selectedPlanetId}:${this.ui.activeEventId}`;
+    const shouldAnimate = this.mountedKind !== screen || this.mountedSubKey !== subKey;
+    const animClass = shouldAnimate ? this.ui.transitionClass : '';
+    this.mountedKind = screen;
+    this.mountedSubKey = subKey;
+
+    if (screen === 'boot') {
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill" style="height: ${vm.viewportHeight}px;">
+          <div class="boot-screen">
+            <span class="boot-title">英仙座远航</span>
+            <span class="boot-caption">全息舰桥控制系统就绪中</span>
+            <div class="boot-progress-track"><div class="boot-progress-fill"></div></div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'menu') {
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="menu-header">
+            <span class="menu-eyebrow">本地远征存档 · ${vm.isGazeControl ? '视线控制模式' : '镜腿操控模式'}</span>
+            <div class="menu-title-row">
+              <img class="iso-icon iso-icon-md" src="/assets/icons/iso-star.png" alt="" />
+              <span class="menu-title">英仙座远航</span>
+            </div>
+            <span class="menu-status">${escapeHtml(vm.menuStatus)}</span>
+            <span class="menu-note">离线最多累计 30 分钟 · 稳定度越低维持越高</span>
+          </div>
+          <div class="menu-actions">
+            <button class="action-button menu-btn primary ${f('menu-continue')}" data-action="continue">${p('menu-continue')}${escapeHtml(vm.menuPrimaryLabel)}</button>
+            <button class="action-button menu-btn quiet ${f('menu-control-toggle')}" data-action="toggle-control">${p('menu-control-toggle')}${escapeHtml(vm.menuControlLabel)}</button>
+            <button class="action-button menu-btn quiet ${f('menu-tts-toggle')}" data-action="cycle-tts">${p('menu-tts-toggle')}${escapeHtml(vm.menuTtsLabel)}</button>
+            <button class="action-button menu-btn quiet ${f('menu-colony-upkeep')}" data-action="toggle-upkeep">${p('menu-colony-upkeep')}${escapeHtml(vm.menuUpkeepLabel)}</button>
+          </div>
+          ${vm.menuStarted ? `
+            <div class="menu-actions-tail">
+              <button class="menu-btn ${vm.resetArmed ? 'action-button primary' : 'action-button quiet'} ${f('menu-reset')}" data-action="reset">${p('menu-reset')}${escapeHtml(vm.menuRestartLabel)}</button>
+              <button class="action-button menu-btn quiet ${f('menu-exit')}" data-action="exit">${p('menu-exit')}退出游戏</button>
+            </div>
+          ` : `
+            <button class="action-button menu-exit-solo quiet ${f('menu-exit')}" data-action="exit">${p('menu-exit')}退出游戏</button>
+          `}
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'opening') {
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="screen-head">
+            <span class="screen-title">建立第一座殖民地</span>
+            <span class="screen-kicker">选择初始据点</span>
+          </div>
+          <span class="screen-copy opening-copy-bar">${vm.isGazeControl ? '瞄准初始行星停留一圈确认并进入左舷舰桥。' : '镜腿上下滑选择初始行星，单击确认进入左舷舰桥。'}</span>
+          <div class="opening-list">
+            ${vm.openingPlanets.map((item) => `
+              <button class="${item.rowClass}" data-action="start-colony" data-planet-id="${item.id}">
+                <span class="planet-index">${item.focusId === vm.focusTargetId ? '▶' : item.ordinal}</span>
+                <div class="opening-copy">
+                  <span class="opening-name">${escapeHtml(item.name)}</span>
+                  <span class="opening-flavor">${escapeHtml(item.flavor)}</span>
+                </div>
+                <span class="opening-outputs">${escapeHtml(item.outputs)}</span>
+                <span class="planet-enter">${item.focusId === vm.focusTargetId ? '●' : '›'}</span>
+              </button>
+            `).join('')}
+          </div>
+          <div class="screen-bottom-actions single">
+            <button class="action-button bottom-btn quiet ${f('opening-back')}" data-action="go-menu">${p('opening-back')}返回主菜单</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'planet' && vm.selectedPlanet) {
+      const sp = vm.selectedPlanet;
+      const hasAction = sp.isEnemy || sp.canColonize || sp.canReturn;
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="screen-head">
+            <span class="screen-title">${escapeHtml(sp.symbol)} ${escapeHtml(sp.name)}</span>
+            <span class="screen-kicker">${escapeHtml(sp.owner)} · ${escapeHtml(sp.marker)}</span>
+          </div>
+          <div class="detail-clean">
+            <span class="detail-clean-copy">${escapeHtml(sp.flavor)}</span>
+            <div class="detail-clean-stats">
+              <div class="detail-clean-stat"><span class="detail-clean-key">每分钟产出</span><span class="detail-clean-value">${escapeHtml(sp.output)}</span></div>
+              <div class="detail-clean-stat"><span class="detail-clean-key">稳定度</span><span class="detail-clean-value">${sp.stability}</span></div>
+              <div class="detail-clean-stat"><span class="detail-clean-key">科研值</span><span class="detail-clean-value">${sp.researchValue} / 100</span></div>
+              ${sp.isOwned ? `<div class="detail-clean-stat"><span class="detail-clean-key">每分钟维持</span><span class="detail-clean-value">${escapeHtml(sp.upkeepLabel)} · ${escapeHtml(sp.upkeepMeta)}</span></div>` : ''}
+              <div class="detail-clean-stat"><span class="detail-clean-key">${escapeHtml(sp.requirementLabel)}</span><span class="detail-clean-value">${escapeHtml(sp.recommendedLabel)}</span></div>
+            </div>
+          </div>
+          <div class="screen-bottom-actions ${hasAction ? 'dual' : 'single'}">
+            <button class="action-button bottom-btn quiet ${f('planet-back')}" data-action="go-back">${p('planet-back')}返回星域</button>
+            ${sp.isEnemy ? `<button class="action-button bottom-btn primary ${f('planet-action')}" data-action="prepare-expedition" data-planet-id="${sp.id}">${p('planet-action')}配置远征</button>` : ''}
+            ${sp.canColonize ? `<button class="action-button bottom-btn primary ${f('planet-action')}" data-action="open-colonize">${p('planet-action')}殖民</button>` : ''}
+            ${sp.canReturn ? `<button class="bottom-btn ${this.ui.returnArmed ? 'action-button primary' : 'action-button quiet'} ${f('planet-action')}" data-action="return-colony">${p('planet-action')}${this.ui.returnArmed ? '再次确认归还' : '归还殖民地'}</button>` : ''}
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'colonize' && vm.colonizeTarget) {
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="screen-head">
+            <span class="screen-title">${escapeHtml(vm.colonizeTarget.name)}</span>
+            <span class="screen-kicker">殖民确认</span>
+          </div>
+          <div class="expedition-clean">
+            <div class="expedition-top">
+              <div class="expedition-metric"><span class="expedition-metric-key">可用舰船</span><span class="expedition-metric-value">${vm.colonizeAvailable}</span></div>
+              <div class="expedition-metric"><span class="expedition-metric-key">殖民需求</span><span class="expedition-metric-value">${vm.colonizeRequired}</span></div>
+              <div class="expedition-metric"><span class="expedition-metric-key">预计结果</span><span class="expedition-metric-value">${escapeHtml(vm.colonizeStatusLabel)}</span></div>
+            </div>
+            <span class="colonize-alert ${vm.colonizeSufficient ? '' : 'risk'}">${escapeHtml(vm.colonizeAlertText)}</span>
+          </div>
+          <div class="screen-bottom-actions dual">
+            <button class="action-button bottom-btn quiet ${f('colonize-back')}" data-action="go-back">${p('colonize-back')}返回</button>
+            <button class="bottom-btn ${vm.colonizeCanStart ? 'action-button primary' : 'action-button disabled'} ${f('colonize-confirm')}" data-action="confirm-colonize">${p('colonize-confirm')}${escapeHtml(vm.colonizeConfirmLabel)}</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'mail') {
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="screen-head">
+            <span class="screen-title">殖民邮件</span>
+            <span class="screen-kicker">${vm.mailPending}/3 待处理</span>
+          </div>
+          ${vm.mailEvents.length ? `
+            <div class="mail-list">
+              ${vm.mailEvents.map((item) => `
+                <button class="${item.rowClass}" data-action="open-mail" data-event-id="${item.id}">
+                  <span class="mail-index">${item.focusId === vm.focusTargetId ? '▶' : escapeHtml(item.index)}</span>
+                  <div class="mail-copy">
+                    <span class="mail-title">${escapeHtml(item.title)}</span>
+                    <span class="mail-source">${escapeHtml(item.sourceLine)}</span>
+                  </div>
+                  <span class="planet-enter">${item.focusId === vm.focusTargetId ? '●' : '›'}</span>
+                </button>
+              `).join('')}
+            </div>
+          ` : '<div class="empty-box"><span>暂无待处理邮件</span><span>新邮件会自动抵达。</span></div>'}
+          <div class="screen-bottom-actions single">
+            <button class="action-button bottom-btn quiet ${f('mail-back')}" data-action="go-bridge" data-zone="bridge-left">${p('mail-back')}返回左舷总览</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'mail-detail' && vm.activeEvent) {
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="screen-head">
+            <span class="screen-title">${escapeHtml(vm.activeEvent.title)}</span>
+            <span class="screen-kicker">${escapeHtml(vm.activeEvent.source)}</span>
+          </div>
+          <div class="mail-detail">
+            <span class="mail-body">${escapeHtml(vm.activeEvent.displayBody)}</span>
+            <div class="mail-options">
+              ${vm.eventOptions.map((opt) => `
+                <button class="${opt.className}" data-action="mail-option" data-option-index="${opt.index}">
+                  <span>${opt.focusId === vm.focusTargetId ? '▶ ' : ''}${opt.ordinal} · ${escapeHtml(opt.label)}</span>
+                  <span class="choice-preview">${escapeHtml(opt.preview)}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+          <div class="screen-bottom-actions dual">
+            <button class="action-button bottom-btn quiet ${f('mail-detail-speak')}" data-action="mail-speak">${p('mail-detail-speak')}${vm.ttsSpeaking ? '停止朗读' : '朗读邮件'}</button>
+            <button class="action-button bottom-btn quiet ${f('mail-detail-back')}" data-action="go-back">${p('mail-detail-back')}返回邮箱</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'trade') {
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="screen-head">
+            <span class="screen-title">阵营贸易</span>
+            <span class="screen-kicker trade-relations">海帕 ${vm.relationStarCore} · 陆巡 ${vm.relationHeavyWall}</span>
+          </div>
+          <div class="trade-list">
+            ${vm.tradeOffers.map((item) => `
+              <button class="${item.rowClass}" data-action="trade-offer" data-offer-id="${item.id}">
+                <div class="trade-copy">
+                  <span class="trade-title">${item.focusId === vm.focusTargetId ? '▶ ' : ''}${escapeHtml(item.faction)} / ${escapeHtml(item.name)}</span>
+                  <span class="trade-meta">${escapeHtml(item.meta)}</span>
+                </div>
+                <span class="trade-price">${escapeHtml(item.price)}</span>
+                <span class="trade-go">交换</span>
+              </button>
+            `).join('')}
+          </div>
+          <div class="screen-bottom-actions single">
+            <button class="action-button bottom-btn quiet ${f('trade-back')}" data-action="go-bridge" data-zone="bridge-right">${p('trade-back')}返回右舷舰队</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'expedition' && vm.expeditionTarget) {
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="screen-head">
+            <span class="screen-title">${escapeHtml(vm.expeditionTarget.name)}</span>
+            <span class="screen-kicker">敌对目标 · ${escapeHtml(vm.expeditionTarget.tierLabel)}</span>
+          </div>
+          <div class="expedition-clean">
+            <div class="expedition-top">
+              <div class="expedition-metric"><span class="expedition-metric-key">可用舰船</span><span class="expedition-metric-value">${vm.availableShips}</span></div>
+              <div class="expedition-metric"><span class="expedition-metric-key">推荐投入</span><span class="expedition-metric-value">${vm.expeditionTarget.recommended}</span></div>
+              <div class="expedition-metric"><span class="expedition-metric-key">预计胜率</span><span class="expedition-metric-value">${vm.expeditionWinChance}%</span></div>
+            </div>
+            <span class="expedition-alert">${escapeHtml(vm.expeditionDanger)}</span>
+            <span class="expedition-rule">步进 10（不足 10 艘可全额投入）；每船耗人/能/合各 1。</span>
+            <div class="investment-clean">
+              <button class="action-button invest-step-btn ${f('expedition-minus')}" data-action="adjust-investment" data-delta="-10">${p('expedition-minus')}-10</button>
+              <div class="investment-value-clean">
+                <span class="investment-value-number">${vm.investment}</span>
+                <span class="investment-value-caption">出征舰船 / 上限 ${vm.investmentMax}</span>
+              </div>
+              <button class="action-button invest-step-btn ${f('expedition-plus')}" data-action="adjust-investment" data-delta="10">${p('expedition-plus')}+10</button>
+            </div>
+          </div>
+          <div class="screen-bottom-actions dual">
+            <button class="action-button bottom-btn quiet ${f('expedition-back')}" data-action="go-back">${p('expedition-back')}返回</button>
+            <button class="bottom-btn ${vm.investment > 0 ? 'action-button primary' : 'action-button disabled'} ${f('expedition-confirm')}" data-action="confirm-expedition">${p('expedition-confirm')}确认远征</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'travel' && vm.travelData) {
+      if (shouldAnimate || !elements.viewport.querySelector('#travelCanvas')) {
+        elements.viewport.innerHTML = `
+          <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+            <div class="screen-head">
+              <span class="screen-title">远征舰队跃迁中</span>
+              <span class="screen-kicker" id="travel-sec">剩余 ${vm.travelData.secondsLeft} 秒</span>
+            </div>
+            <div class="travel-warp-box">
+              <canvas id="travelCanvas" class="travel-canvas" width="${vm.viewportWidth}" height="152" style="width: ${vm.viewportWidth}px; height: 152px;"></canvas>
+            </div>
+            <div class="travel-stage">
+              <div class="travel-endpoints"><span>${escapeHtml(vm.travelData.fromLabel)}</span><span class="travel-right">${escapeHtml(vm.travelData.toLabel)}</span></div>
+              <div class="travel-track"><div class="travel-progress" id="travel-bar" style="width: ${vm.travelData.progress}%;"></div></div>
+              <div class="travel-caption"><span>黑洞虫洞航道</span><span class="travel-right" id="travel-pct">${vm.travelData.progress}%</span></div>
+            </div>
+            <div class="screen-bottom-actions single">
+              <button class="action-button bottom-btn primary ${f('travel-bridge')}" id="travel-bridge-btn" data-action="go-bridge" data-zone="bridge-center">${p('travel-bridge')}返回中枢等待</button>
+            </div>
+          </div>
+        `;
+      } else {
+        const secEl = elements.viewport.querySelector('#travel-sec');
+        const barEl = elements.viewport.querySelector('#travel-bar');
+        const pctEl = elements.viewport.querySelector('#travel-pct');
+        const btnEl = elements.viewport.querySelector('#travel-bridge-btn');
+        if (secEl) secEl.textContent = `剩余 ${vm.travelData.secondsLeft} 秒`;
+        if (barEl) barEl.style.width = `${vm.travelData.progress}%`;
+        if (pctEl) pctEl.textContent = `${vm.travelData.progress}%`;
+        if (btnEl) {
+          btnEl.className = `action-button bottom-btn primary ${f('travel-bridge')}`;
+          btnEl.textContent = `${p('travel-bridge')}返回中枢等待`;
+        }
+      }
+      return;
+    }
+
+    if (screen === 'battle') {
+      if (shouldAnimate || !elements.viewport.querySelector('#battleCanvas')) {
+        elements.viewport.innerHTML = `
+          <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+            <div class="battle-stage ${escapeHtml(this.ui.battleStageClass)}">
+              <div class="battle-hud-top">
+                <span class="battle-signal">${escapeHtml(this.ui.battleSignal)}</span>
+                <span class="screen-kicker">${escapeHtml(this.ui.battleTargetName)}</span>
+              </div>
+              <div class="battle-cg">
+                <canvas id="battleCanvas" class="battle-canvas" width="${vm.viewportWidth}" height="224" style="width: ${vm.viewportWidth}px; height: 224px;"></canvas>
+              </div>
+              <div class="battle-hud-bottom">
+                <span class="battle-title">${escapeHtml(this.ui.battleTitle)}</span>
+                <span class="battle-subtitle">${escapeHtml(this.ui.battleSubtitle)}</span>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+      return;
+    }
+
+    if (screen === 'result' && vm.resultData) {
+      const r = vm.resultData;
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="screen-head">
+            <span class="screen-title">${escapeHtml(r.headerTitle)}</span>
+            <span class="screen-kicker">${escapeHtml(r.wonLabel)}</span>
+          </div>
+          <div class="result-layout">
+            <div class="result-hero">
+              <span class="result-title">${escapeHtml(r.title)}</span>
+              <span class="result-copy">${escapeHtml(r.text)}</span>
+              <span class="screen-meta">${escapeHtml(r.objective)}</span>
+            </div>
+            <div class="result-stats">
+              <div class="open-panel">
+                <div class="panel-line"><span class="panel-line-label">目标</span><span class="panel-line-value">${escapeHtml(r.targetName)}</span></div>
+                <div class="panel-line"><span class="panel-line-label">投入</span><span class="panel-line-value">${r.investment} / ${r.recommended}</span></div>
+                <div class="panel-line"><span class="panel-line-label">损耗</span><span class="panel-line-value">${r.lostShips} 舰</span></div>
+                <div class="panel-line"><span class="panel-line-label">新产出</span><span class="panel-line-value">${escapeHtml(r.outputText)}</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="screen-bottom-actions single">
+            <button class="action-button bottom-btn primary ${f('result-finish')}" data-action="finish-result">${p('result-finish')}${r.kind === 'colonize' ? '返回行星详情' : '返回舰桥'}</button>
+          </div>
+        </div>
+      `;
     }
   }
-
-  showToast(message) {
-    clearTimeout(this.toastTimer);
-    elements.toast.textContent = message;
-    elements.toast.hidden = false;
-    this.toastTimer = setTimeout(() => {
-      elements.toast.hidden = true;
-    }, 2400);
-  }
-
-  firstNextTarget() {
-    return PLANETS
-      .filter((planet) => this.game.planets[planet.id].owner !== 'player')
-      .sort((left, right) => left.page - right.page || (left.recommended || 0) - (right.recommended || 0))[0] || null;
-  }
-
-  relationLine() {
-    return `海帕 ${signed(this.game.relations.starCore)} / 陆巡 ${signed(this.game.relations.heavyWall)}`;
-  }
-
-  buildTravelData(expedition, now) {
-    if (!expedition) return null;
-    const target = PLANET_BY_ID[expedition.targetId];
-    const owned = Game.getOwnedPlanets(this.game);
-    const fromPage = owned.length ? Math.max(...owned.map((planet) => planet.page)) : 1;
-    const total = Math.max(1000, expedition.arrivedAt - expedition.startedAt);
-    const elapsed = clamp(now - expedition.startedAt, 0, total);
-    const remaining = Math.max(0, expedition.arrivedAt - now);
-    return {
-      fromLabel: `PAGE 0${fromPage} / ${PAGE_LABELS[fromPage]}`,
-      toLabel: `PAGE 0${target.page} / ${target.name}`,
-      secondsLeft: Math.ceil(remaining / 1000),
-      progress: Math.round((elapsed / total) * 100),
-      durationClass: `travel-dot duration-${expedition.durationSeconds}`,
-    };
-  }
 }
 
-function formatSignedAngle(radians) {
-  const degrees = Math.round((Number(radians) || 0) * 180 / Math.PI);
-  const magnitude = Math.abs(degrees);
-  return `${degrees >= 0 ? '+' : '-'}${magnitude < 10 ? '0' : ''}${magnitude}°`;
-}
-
-function clamp(value, min, max) {
-  return Math.max(min, Math.min(max, value));
-}
-
-function signed(value) {
-  return `${value >= 0 ? '+' : ''}${value}`;
-}
-
-function formatClock(ms) {
-  const total = Math.max(0, Math.ceil(ms / 1000));
-  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
-}
-
-function outputLine(planet) {
-  return `${RESOURCE_SHORT_LABELS.population}+${planet.output.population} ${RESOURCE_SHORT_LABELS.energy}+${planet.output.energy} ${RESOURCE_SHORT_LABELS.alloy}+${planet.output.alloy}`;
-}
-
-function formatUpkeep(upkeep) {
-  return `人口 -${upkeep.population} / 能源 -${upkeep.energy} / 合金 -${upkeep.alloy}`;
-}
-
-function ownerLabel(owner) {
-  if (owner === 'player') return '己方';
-  if (owner === 'unowned') return '无阵营';
-  return FACTIONS[owner] ? FACTIONS[owner].shortName : '未知';
-}
-
-function resourceLabel(key) {
-  return RESOURCE_LABELS[key] || key;
-}
-
-function planetNumber(label, value) {
-  return `<span class="planet-number"><span class="planet-number-key">${label}</span><span>+${value}</span></span>`;
-}
-
-function statRow(label, value) {
-  return `<div class="stat-row"><span class="stat-key">${label}</span><span class="stat-value">${value}</span></div>`;
-}
-
-function fleetStat(label, value) {
-  return `<div class="fleet-stat"><span class="fleet-stat-key">${label}</span><span class="fleet-stat-value">${value}</span></div>`;
-}
-
-function summaryBlock(label, value) {
-  return `<div class="summary-block"><span class="summary-key">${label}</span><span class="summary-value">${value}</span></div>`;
-}
-
-function expeditionMetric(label, value) {
-  return `<div class="expedition-metric"><span class="expedition-metric-key">${label}</span><span class="expedition-metric-value">${value}</span></div>`;
-}
-
-function escapeHtml(value) {
-  return String(value)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-}
-
-new DemoPreview();
-
+new GlassesPreview();

@@ -10,6 +10,9 @@ import {
 
 export const SAVE_KEY = 'perseus-voyage.save.v1';
 export const SAVE_VERSION = 1;
+export const SPATIAL_MODES = Object.freeze(['spatial', 'temple']);
+export const CONTROL_MODES = Object.freeze(['gaze', 'temple']);
+export const TTS_MODES = Object.freeze(['critical', 'full', 'off']);
 export const MINUTE_MS = 60 * 1000;
 export const AUTO_CLAIM_INTERVAL_MS = 10 * 1000;
 export const CYCLE_MS = MINUTE_MS;
@@ -75,12 +78,37 @@ function normalizeRelation(value) {
   );
 }
 
+function normalizeSpatialMode(source) {
+  if (source?.controlMode === 'gaze') return 'spatial';
+  if (source?.controlMode === 'temple') return 'temple';
+  if (source?.spatialMode === 'spatial' || source?.spatialMode === 'temple') {
+    return source.spatialMode;
+  }
+  if (source?.gazeControlEnabled !== undefined) {
+    return source.gazeControlEnabled ? 'spatial' : 'temple';
+  }
+  return 'spatial';
+}
+
+function normalizeTtsMode(value) {
+  return TTS_MODES.includes(value) ? value : 'critical';
+}
+
 function normalizeSettings(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
+  const spatialMode = normalizeSpatialMode(source);
+  const controlMode = spatialMode === 'temple' ? 'temple' : 'gaze';
   return {
     colonyUpkeepEnabled: source.colonyUpkeepEnabled === undefined
       ? true
       : Boolean(source.colonyUpkeepEnabled),
+    controlMode,
+    spatialMode,
+    gazeControlEnabled: controlMode === 'gaze',
+    ttsMode: normalizeTtsMode(source.ttsMode),
+    voiceListenEnabled: source.voiceListenEnabled === undefined
+      ? true
+      : Boolean(source.voiceListenEnabled),
   };
 }
 
@@ -158,6 +186,11 @@ export function createDefaultState(now = Date.now()) {
     selectedStartId: null,
     settings: {
       colonyUpkeepEnabled: true,
+      controlMode: 'gaze',
+      spatialMode: 'spatial',
+      gazeControlEnabled: true,
+      ttsMode: 'critical',
+      voiceListenEnabled: true,
     },
     resources: clone(INITIAL_RESOURCES),
     planets,
@@ -193,6 +226,36 @@ export function createDefaultState(now = Date.now()) {
   };
 }
 
+const EVENT_TEMPLATE_BY_ID = EVENT_TEMPLATES.reduce((catalog, template) => {
+  catalog[template.id] = template;
+  return catalog;
+}, {});
+
+function normalizePendingEvent(rawEvent) {
+  if (!rawEvent || typeof rawEvent !== 'object') return null;
+  const template = EVENT_TEMPLATE_BY_ID[rawEvent.templateId] || null;
+  const rawOptions = Array.isArray(rawEvent.options) ? rawEvent.options : [];
+  const options = rawOptions.map((option, index) => {
+    const templateOption = template?.options?.[index] || null;
+    return {
+      ...option,
+      voiceKeywords: Array.isArray(option.voiceKeywords)
+        ? option.voiceKeywords
+        : templateOption?.voiceKeywords
+          ? [...templateOption.voiceKeywords]
+          : [],
+    };
+  });
+  return {
+    ...rawEvent,
+    shortBody: rawEvent.shortBody || template?.shortBody || rawEvent.body || '',
+    ttsText: rawEvent.ttsText || template?.ttsText || '',
+    voice: rawEvent.voice || template?.voice || null,
+    alarm: rawEvent.alarm !== undefined ? Boolean(rawEvent.alarm) : Boolean(template?.alarm),
+    options,
+  };
+}
+
 function normalizePlanetState(raw, planet) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const research = source.research !== undefined && source.research !== null
@@ -223,7 +286,9 @@ export function normalizeState(raw, now = Date.now()) {
     settings: normalizeSettings(raw.settings),
     claimCarry: normalizeClaimCarry(raw.claimCarry),
     planets: {},
-    pendingEvents: Array.isArray(raw.pendingEvents) ? raw.pendingEvents.slice(0, 3) : [],
+    pendingEvents: Array.isArray(raw.pendingEvents)
+      ? raw.pendingEvents.slice(0, 3).map(normalizePendingEvent).filter(Boolean)
+      : [],
     battleHistory: Array.isArray(raw.battleHistory) ? raw.battleHistory.slice(0, 12) : [],
   };
 
@@ -315,7 +380,11 @@ function makeEventInstance(state, template, now) {
     templateId: template.id,
     source: template.source,
     title: template.title,
+    shortBody: template.shortBody || template.body,
     body: template.body,
+    ttsText: template.ttsText || '',
+    voice: template.voice || null,
+    alarm: Boolean(template.alarm),
     planetId,
     createdAt: now,
     options: clone(template.options),
@@ -481,7 +550,8 @@ export function repairShips(inputState) {
   };
 }
 
-export function colonizePlanet(inputState, planetId, now = Date.now()) {
+export function colonizePlanet(inputState, planetId, now = Date.now(), options = {}) {
+  const current = nowValue(now);
   const state = clone(inputState);
   const planet = PLANET_BY_ID[planetId];
   const required = planet ? planet.colonizationShips : null;
@@ -497,29 +567,90 @@ export function colonizePlanet(inputState, planetId, now = Date.now()) {
   }
 
   const available = getAvailableShips(state);
-  if (available < required) {
+  if (available <= 0) {
     return {
       ok: false,
       state: inputState,
-      message: `至少需要 ${required} 艘可用舰船才能殖民。`,
+      message: '当前没有可用舰船，无法出发殖民。',
     };
   }
 
-  const lostShips = required;
-  state.planets[planetId].owner = 'player';
-  state.planets[planetId].stability = 45;
-  state.planets[planetId].occupiedAt = nowValue(now);
-  state.resources.ships = Math.max(0, state.resources.ships - required);
+  const forced = available < required;
+  let won = true;
+  let lostShips = required;
+  let title = '殖民成功';
+  let text = `${planet.name} 殖民信标已点亮，${required} 艘殖民舰队转化为地表基础设施。`;
+  let cgType = 'colonize-success';
+  let outcomeType = 'colonize-success';
 
-  const allOwned = PLANETS.every((item) => state.planets[item.id].owner === 'player');
-  if (allOwned && !state.completedAt) state.completedAt = nowValue(now);
+  if (!forced) {
+    state.planets[planetId].owner = 'player';
+    state.planets[planetId].stability = 45;
+    state.planets[planetId].occupiedAt = current;
+    state.resources.ships = Math.max(0, state.resources.ships - required);
+  } else {
+    const ratio = available / Math.max(1, required);
+    const successChance = ratio < 0.5 ? 0 : Math.round((ratio - 0.5) * 60);
+    const roll = Number.isFinite(options.roll) ? options.roll : Math.random() * 100;
+    if (successChance > 0 && roll < successChance) {
+      won = true;
+      lostShips = available;
+      title = '强行着陆成功';
+      text = `舰队在补给不足的情况下强行突入轨道，${planet.name} 艰难建立前哨站，投入的 ${available} 艘舰船全部损耗。`;
+      cgType = 'colonize-success';
+      outcomeType = 'colonize-forced-success';
+      state.planets[planetId].owner = 'player';
+      state.planets[planetId].stability = 35;
+      state.planets[planetId].occupiedAt = current;
+      state.resources.ships = Math.max(0, state.resources.ships - available);
+    } else {
+      won = false;
+      lostShips = Math.min(available, Math.max(1, Math.round(available * (ratio < 0.5 ? 0.4 : 0.35))));
+      title = '殖民失败';
+      text = `投入舰队低于推荐规模（${available}/${required}），着陆编队在大气层失稳被迫撤回，战损 ${lostShips} 舰。`;
+      cgType = 'colonize-fail';
+      outcomeType = 'colonize-fail';
+      state.fleet.damaged = clamp(state.fleet.damaged + lostShips, 0, state.resources.ships);
+    }
+  }
+
+  if (won) {
+    const allOwned = PLANETS.every((item) => state.planets[item.id].owner === 'player');
+    if (allOwned && !state.completedAt) state.completedAt = current;
+  }
+
+  const deployed = forced ? available : required;
+  const colonizeResult = {
+    id: `colonize-${current}-${planet.id}`,
+    kind: 'colonize',
+    targetId: planet.id,
+    targetName: planet.name,
+    availableShips: available,
+    investment: deployed,
+    recommended: required,
+    forced,
+    cgType,
+    outcomeType,
+    won,
+    title,
+    text,
+    lostShips,
+    startedAt: current,
+    arrivedAt: current,
+    applied: true,
+  };
 
   return {
     ok: true,
+    won,
+    forced,
     state,
     required,
     lostShips,
-    message: `殖民完成：${planet.name} 已接入。${required} 艘殖民舰队全部损耗。`,
+    result: colonizeResult,
+    message: won
+      ? `殖民完成：${planet.name} 已接入。${lostShips} 艘殖民舰队全部损耗。`
+      : `强行殖民失败：${planet.name} 着陆受挫，战损 ${lostShips} 艘舰船。`,
   };
 }
 
@@ -566,6 +697,55 @@ export function setColonyUpkeepEnabled(inputState, enabled) {
   if (!state.settings.colonyUpkeepEnabled) {
     state.claimCarry.colonyMaintenance = emptyResourceCarry();
   }
+  return state;
+}
+
+export function setControlMode(inputState, mode) {
+  const state = clone(inputState);
+  const resolvedControl = typeof mode === 'boolean'
+    ? (mode ? 'gaze' : 'temple')
+    : (mode === 'temple' ? 'temple' : 'gaze');
+  const resolvedSpatial = resolvedControl === 'temple' ? 'temple' : 'spatial';
+  state.settings = {
+    ...normalizeSettings(state.settings),
+    controlMode: resolvedControl,
+    spatialMode: resolvedSpatial,
+    gazeControlEnabled: resolvedControl === 'gaze',
+  };
+  return state;
+}
+
+export function setSpatialMode(inputState, mode) {
+  const resolvedControl = typeof mode === 'boolean'
+    ? (mode ? 'gaze' : 'temple')
+    : (mode === 'temple' ? 'temple' : 'gaze');
+  return setControlMode(inputState, resolvedControl);
+}
+
+export function setGazeControlEnabled(inputState, enabled) {
+  return setControlMode(inputState, Boolean(enabled));
+}
+
+export function cycleTtsMode(currentMode) {
+  const index = TTS_MODES.indexOf(currentMode);
+  return TTS_MODES[(index + 1) % TTS_MODES.length];
+}
+
+export function setTtsMode(inputState, mode) {
+  const state = clone(inputState);
+  state.settings = {
+    ...normalizeSettings(state.settings),
+    ttsMode: normalizeTtsMode(mode),
+  };
+  return state;
+}
+
+export function setVoiceListenEnabled(inputState, enabled) {
+  const state = clone(inputState);
+  state.settings = {
+    ...normalizeSettings(state.settings),
+    voiceListenEnabled: Boolean(enabled),
+  };
   return state;
 }
 
@@ -732,12 +912,13 @@ export function claimAll(inputState, now = Date.now()) {
 }
 
 export function getTravelSeconds(state, targetPlanet) {
-  if (targetPlanet.page === 4) return 15;
+  const targetTier = targetPlanet.tier || targetPlanet.page || 1;
+  if (targetTier === 4) return 15;
   const owned = getOwnedPlanets(state);
-  const homePage = owned.length
-    ? Math.max(...owned.map((planet) => planet.page))
+  const homeTier = owned.length
+    ? Math.max(...owned.map((planet) => planet.tier || planet.page || 1))
     : 1;
-  const distance = Math.abs(targetPlanet.page - homePage);
+  const distance = Math.abs(targetTier - homeTier);
   return distance <= 1 ? 5 : 10;
 }
 
@@ -751,6 +932,14 @@ export function getMaxInvestment(state) {
       Math.floor(state.resources.alloy),
     ),
   );
+}
+
+export function adjustExpeditionInvestment(current, delta, maxInvestment) {
+  const max = Math.max(0, Math.floor(toSafeNumber(maxInvestment, 0)));
+  const currentValue = clamp(Math.round(toSafeNumber(current, 0)), 0, max);
+  const step = Math.round(toSafeNumber(delta, 0));
+  if (max === 0 || step === 0) return currentValue;
+  return clamp(currentValue + step, 0, max);
 }
 
 export function getEstimatedWinChance(target, investment) {
@@ -854,6 +1043,13 @@ export function startExpedition(inputState, targetId, investment, now = Date.now
 
   const selectedInvestment = Math.max(0, Math.round(toSafeNumber(investment, 0)));
   const maxInvestment = getMaxInvestment(state);
+  if (selectedInvestment <= 0) {
+    return {
+      ok: false,
+      state: inputState,
+      message: '请至少投入 1 艘舰船（步进 10，不足 10 艘时可投入全部可用上限）。',
+    };
+  }
   if (selectedInvestment > maxInvestment) {
     return {
       ok: false,
@@ -915,6 +1111,23 @@ function applyBattleResult(state, result) {
 
 export function reconcileState(inputState, now = Date.now()) {
   const current = nowValue(now);
+  const expeditionDue = Boolean(
+    inputState.fleet?.expedition && current >= inputState.fleet.expedition.arrivedAt,
+  );
+  const needsEventUpdate = Boolean(
+    inputState.started && (
+      (inputState.pendingEvents.length < 3 && (
+        !Number.isFinite(inputState.nextEventAt)
+        || inputState.nextEventAt <= 0
+        || inputState.nextEventAt <= current
+      ))
+      || (inputState.pendingEvents.length >= 3 && inputState.nextEventAt !== 0)
+    ),
+  );
+  if (!expeditionDue && !needsEventUpdate) {
+    return { state: inputState, arrived: false, changed: false };
+  }
+
   const state = clone(inputState);
   let arrived = false;
   let changed = false;
@@ -954,20 +1167,6 @@ export function acknowledgeBattleResult(inputState) {
   const state = clone(inputState);
   state.lastBattleResult = null;
   return state;
-}
-
-function applyResourceChange(state, changes) {
-  if (!changes) return [];
-  const lines = [];
-  Object.keys(changes).forEach((key) => {
-    if (!Object.prototype.hasOwnProperty.call(state.resources, key)) return;
-    const requested = Math.round(toSafeNumber(changes[key], 0));
-    const before = state.resources[key];
-    state.resources[key] = Math.max(0, before + requested);
-    const actual = state.resources[key] - before;
-    lines.push(`${key === 'ships' ? '舰船' : key}${actual >= 0 ? '+' : ''}${actual}`);
-  });
-  return lines;
 }
 
 function addResearch(state, planetId, amount) {
@@ -1109,7 +1308,7 @@ function applyTickerEffect(state, template) {
     state.resources[resource] = Math.max(0, before + requested);
     const actual = state.resources[resource] - before;
     const label = resource === 'population' ? '人口' : resource === 'energy' ? '能源' : '合金';
-    resultParts.push(`${actual >= 0 ? '[' : '[!]'} ${label} ${actual >= 0 ? '+' : ''}${actual}`);
+    resultParts.push(`${actual >= 0 ? '[+]' : '[!]'} ${label} ${actual >= 0 ? '+' : ''}${actual}`);
   }
 
   if (template.effect.research) {
@@ -1148,9 +1347,10 @@ function applyTickerEffect(state, template) {
 
 export function maybeAdvanceTicker(inputState, now = Date.now()) {
   const current = nowValue(now);
+  if (!inputState.started || current - inputState.lastTickerAt < MINUTE_MS) {
+    return { state: inputState, advanced: false };
+  }
   const state = clone(inputState);
-  if (!state.started) return { state, advanced: false };
-  if (current - state.lastTickerAt < MINUTE_MS) return { state, advanced: false };
 
   const template = TICKER_TEMPLATES[state.tickerCursor % TICKER_TEMPLATES.length];
   state.tickerCursor += 1;

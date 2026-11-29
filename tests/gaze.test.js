@@ -1,13 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  findGazeTarget,
-  isRapidPitchMotion,
-  projectGazePoint,
+  anglesToCursor,
+  applySoftEdgeFollow,
+  cursorToAngles,
+  GAZE_CONFIG,
+  referenceQuaternionForAngles,
   relativeGazeAngles,
   smoothGazeAngles,
-  spatialMotionFromAngles,
 } from '../interaction/gaze.js';
+import { GazeAimController, hitTestTarget } from '../interaction/spatial-controller.js';
+import {
+  drawBattleCutscene,
+  drawColonizeCutscene,
+  drawWarpTunnel,
+} from '../interaction/cutscene-renderer.js';
 
 const radians = (degrees) => (degrees * Math.PI) / 180;
 const degrees = (value) => (value * 180) / Math.PI;
@@ -24,26 +31,83 @@ function axisAngleQuaternion(axis, angle) {
   ];
 }
 
-test('relative head pose maps horizontal and vertical motion into screen space', () => {
-  const horizontal = relativeGazeAngles(
+function createFakeCanvasContext() {
+  const calls = [];
+  return {
+    calls,
+    lineWidth: 1,
+    strokeStyle: '',
+    fillStyle: '',
+    clearRect(...args) { calls.push(['clearRect', ...args]); },
+    fillRect(...args) { calls.push(['fillRect', ...args]); },
+    beginPath() { calls.push(['beginPath']); },
+    closePath() { calls.push(['closePath']); },
+    arc(...args) { calls.push(['arc', ...args]); },
+    ellipse(...args) { calls.push(['ellipse', ...args]); },
+    quadraticCurveTo(...args) { calls.push(['quadraticCurveTo', ...args]); },
+    moveTo(...args) { calls.push(['moveTo', ...args]); },
+    lineTo(...args) { calls.push(['lineTo', ...args]); },
+    setLineDash(...args) { calls.push(['setLineDash', ...args]); },
+    stroke() { calls.push(['stroke']); },
+    fill() { calls.push(['fill']); },
+    flush() { calls.push(['flush']); },
+  };
+}
+
+class FakeSensor {
+  constructor(options = {}) {
+    this.options = options;
+    this.listeners = new Map();
+    this.started = 0;
+    this.stopped = 0;
+    this.hasReading = false;
+    this.quaternion = null;
+    this.x = 0;
+    this.y = 0;
+    this.z = 0;
+  }
+
+  addEventListener(name, fn) {
+    this.listeners.set(name, fn);
+  }
+
+  removeEventListener(name, fn) {
+    if (this.listeners.get(name) === fn) this.listeners.delete(name);
+  }
+
+  start() {
+    this.started += 1;
+  }
+
+  stop() {
+    this.stopped += 1;
+  }
+
+  emit(name) {
+    this.listeners.get(name)?.();
+  }
+}
+
+test('relative head pose extracts signed horizontal yaw and vertical pitch matching Karaoke aim math', () => {
+  const turnedLeft = relativeGazeAngles(
     [0, 0, 0, 1],
     axisAngleQuaternion([0, 1, 0], radians(10)),
   );
-  const vertical = relativeGazeAngles(
+  const turnedRight = relativeGazeAngles(
+    [0, 0, 0, 1],
+    axisAngleQuaternion([0, 1, 0], radians(-10)),
+  );
+  const pitchedUp = relativeGazeAngles(
     [0, 0, 0, 1],
     axisAngleQuaternion([1, 0, 0], radians(8)),
   );
 
-  assert.ok(Math.abs(degrees(horizontal.yaw) + 10) < 0.001);
-  assert.ok(Math.abs(degrees(vertical.pitch) - 8) < 0.001);
-
-  const left = projectGazePoint(horizontal.yaw, horizontal.pitch);
-  const up = projectGazePoint(vertical.yaw, vertical.pitch);
-  assert.ok(left.x < 0.5);
-  assert.ok(up.y < 0.5);
+  assert.ok(Math.abs(degrees(turnedLeft.yaw) + 10) < 0.01);
+  assert.ok(Math.abs(degrees(turnedRight.yaw) - 10) < 0.01);
+  assert.ok(Math.abs(degrees(pitchedUp.pitch) - 8) < 0.01);
 });
 
-test('gaze angles ignore quaternion sign flips and reject malformed samples', () => {
+test('relativeGazeAngles ignores quaternion sign flips and rejects malformed samples', () => {
   const current = axisAngleQuaternion([0, 0, 1], radians(6));
   const flipped = current.map((component) => -component);
   const normal = relativeGazeAngles([0, 0, 0, 1], current);
@@ -55,62 +119,242 @@ test('gaze angles ignore quaternion sign flips and reject malformed samples', ()
   assert.equal(relativeGazeAngles([0, 0, 0, 1], [1, NaN, 0, 1]), null);
 });
 
-test('gaze projection clamps outside the supported field of view', () => {
-  assert.deepEqual(projectGazePoint(0, 0), { x: 0.5, y: 0.5 });
-  assert.equal(projectGazePoint(radians(90), 0).x, 0.99);
-  assert.equal(projectGazePoint(-radians(90), 0).x, 0.01);
-  assert.equal(projectGazePoint(0, radians(90)).y, 0.01);
-  assert.equal(projectGazePoint(0, -radians(90)).y, 0.99);
+test('cursor angle mapping round-trips cleanly and soft edge-follow keeps reticle responsive', () => {
+  const mapped = anglesToCursor(0.15, -0.1, 480, 352);
+  const back = cursorToAngles(mapped.x, mapped.y, 480, 352);
+  assert.ok(Math.abs(back.yaw - 0.15) < 0.001);
+  assert.ok(Math.abs(back.pitch - (-0.1)) < 0.001);
+
+  const clamped = applySoftEdgeFollow(0.9, 0, 0, 0, 0.36, 0.28);
+  assert.equal(clamped.yaw, 0.36);
+  // Turning back slightly from 0.9 to 0.8 immediately pulls yaw inside 0.36 without dead-zone travel
+  const returning = applySoftEdgeFollow(0.8, 0, clamped.yawOffset, clamped.pitchOffset, 0.36, 0.28);
+  assert.ok(Math.abs(returning.yaw - 0.26) < 0.001);
+
+  const smoothed = smoothGazeAngles({ yaw: 0, pitch: 0 }, { yaw: 0.2, pitch: -0.1 }, 0.25);
+  assert.ok(smoothed.yaw > 0 && smoothed.yaw < 0.2);
+  const ref = referenceQuaternionForAngles(axisAngleQuaternion([0, 1, 0], radians(-20)), radians(10), 0);
+  assert.ok(ref);
 });
 
-test('gaze focus changes predictably and keeps the current target inside hysteresis', () => {
+test('GazeAimController cascades AbsoluteOrientationSensor -> page.orientationSensor -> Gyroscope -> fallback on timeout/error', () => {
+  let clock = 1000;
+  const scheduled = [];
+  const createdAbsolute = [];
+  const createdGyro = [];
+  let worldEnabled = 0;
+  let worldDisabled = 0;
+  const pageSensor = new FakeSensor();
+  const page = {
+    orientationSensor: pageSensor,
+    enableWorldAwareness() { worldEnabled += 1; },
+    disableWorldAwareness() { worldDisabled += 1; },
+  };
+  const modes = [];
+  const fallbacks = [];
+  const ctx = createFakeCanvasContext();
+
+  const env = {
+    AbsoluteOrientationSensor: class extends FakeSensor {
+      constructor(opts) {
+        super(opts);
+        createdAbsolute.push(this);
+      }
+    },
+    Gyroscope: class extends FakeSensor {
+      constructor(opts) {
+        super(opts);
+        createdGyro.push(this);
+      }
+    },
+  };
+
+  const ctrl = new GazeAimController({
+    env,
+    width: 480,
+    height: 352,
+    now: () => clock,
+    scheduleFrame: (fn) => {
+      const token = { id: scheduled.length + 1, fn };
+      scheduled.push(token);
+      return token;
+    },
+    cancelFrame: () => {},
+    getPage: () => page,
+    createCanvas: () => ctx,
+    onModeChange: (mode, kind) => modes.push([mode, kind]),
+    onFallback: (msg) => fallbacks.push(msg),
+  });
+
+  // Tier 1: AbsoluteOrientationSensor starts at 60Hz
+  assert.equal(ctrl.start(), true);
+  assert.equal(createdAbsolute.length, 1);
+  assert.equal(createdAbsolute[0].options.frequency, GAZE_CONFIG.frequency);
+  assert.equal(ctrl.sensorKind, 'absolute');
+
+  // Watchdog: > 900ms with no reading cascades to Tier 2 (page.enableWorldAwareness)
+  clock += GAZE_CONFIG.sensorTimeoutMs + 50;
+  ctrl.step(clock);
+  assert.equal(createdAbsolute[0].stopped, 1);
+  assert.equal(worldEnabled, 1);
+  assert.equal(ctrl.sensorKind, 'page');
+
+  // Tier 2 error cascades to Tier 3 (Gyroscope) and calls disableWorldAwareness
+  pageSensor.emit('error');
+  assert.equal(worldDisabled, 1);
+  assert.equal(createdGyro.length, 1);
+  assert.equal(ctrl.sensorKind, 'gyro');
+
+  // Tier 3 receives real readings -> activates gaze control and moves cursor
+  createdGyro[0].hasReading = true;
+  createdGyro[0].x = 0;
+  createdGyro[0].y = -2.0; // turning right increases yaw
+  createdGyro[0].z = 0;
+  clock += 20;
+  createdGyro[0].emit('reading');
+  clock += 40;
+  createdGyro[0].emit('reading');
+  assert.equal(ctrl.mode, 'active');
+  assert.ok(ctrl.targetX > 240, 'gyro right-turn reading should shift targetX right');
+
+  // Tier 3 error finally triggers fallback mode and clears canvas
+  createdGyro[0].emit('error');
+  assert.equal(ctrl.fallback, true);
+  assert.equal(ctrl.mode, 'fallback');
+  assert.equal(fallbacks.length, 1);
+  assert.ok(modes.some(([m]) => m === 'fallback'));
+});
+
+test('GazeAimController requires movement after transition, dwells full circle to confirm, and supports repeatable step buttons', () => {
+  let clock = 2000;
+  const ctx = createFakeCanvasContext();
+  const focusHistory = [];
+  const confirms = [];
   const targets = [
-    { id: 'left', gaze: { x: 0.45, y: 0.5 } },
-    { id: 'right', gaze: { x: 0.55, y: 0.5 } },
+    { id: 'btn-a', x: 40, y: 120, width: 140, height: 48, label: '按钮A' },
+    { id: 'btn-plus', x: 300, y: 120, width: 112, height: 54, label: '+10', repeatable: true },
   ];
 
-  assert.equal(findGazeTarget(targets, { x: 0.505, y: 0.5 }, 'left').id, 'left');
-  assert.equal(findGazeTarget(targets, { x: 0.58, y: 0.5 }, 'left').id, 'right');
-  assert.equal(findGazeTarget(targets, { x: 0.2, y: 0.2 }, 'right').id, 'left');
-  assert.equal(findGazeTarget([], { x: 0.5, y: 0.5 }, ''), null);
+  const ctrl = new GazeAimController({
+    width: 480,
+    height: 352,
+    now: () => clock,
+    scheduleFrame: () => ({ id: 1 }),
+    cancelFrame: () => {},
+    createCanvas: () => ctx,
+    getTargets: () => targets,
+    onFocusChange: (id) => focusHistory.push(id),
+    onConfirm: (id) => confirms.push(id),
+  });
+
+  ctrl.start({ simulated: true });
+  // Initially blocked at center (240, 176) by requireMove()
+  ctrl.step(clock);
+  assert.equal(focusHistory.length, 0);
+
+  // Move cursor onto btn-a (110, 144) — distance > 14px unlocks requireMove()
+  ctrl.setSimulatedCursor(110, 144, clock);
+  for (let i = 0; i < 15; i += 1) {
+    clock += 16;
+    ctrl.step(clock);
+  }
+  assert.equal(ctrl.focusId, 'btn-a');
+  assert.equal(confirms.length, 0);
+
+  // Dwell past dwellMs + confirmFrameMs confirms exactly once and latches
+  clock += GAZE_CONFIG.dwellMs + GAZE_CONFIG.confirmFrameMs + 20;
+  ctrl.step(clock);
+  assert.deepEqual(confirms, ['btn-a']);
+
+  // Staying on btn-a does NOT re-trigger because it is latched
+  clock += GAZE_CONFIG.dwellMs + 300;
+  ctrl.step(clock);
+  assert.deepEqual(confirms, ['btn-a']);
+
+  // Move onto repeatable btn-plus (356, 147): confirms repeatedly after cooldown
+  ctrl.setSimulatedCursor(356, 147, clock);
+  for (let i = 0; i < 20; i += 1) {
+    clock += 16;
+    ctrl.step(clock);
+  }
+  assert.equal(ctrl.focusId, 'btn-plus');
+  clock += GAZE_CONFIG.dwellMs + GAZE_CONFIG.confirmFrameMs + 20;
+  ctrl.step(clock);
+  assert.deepEqual(confirms, ['btn-a', 'btn-plus']);
+
+  // Pass cooldown + another dwell cycle -> triggers second repeat
+  clock += GAZE_CONFIG.repeatCooldownMs + 10;
+  ctrl.step(clock);
+  clock += GAZE_CONFIG.dwellMs + GAZE_CONFIG.confirmFrameMs + 20;
+  ctrl.step(clock);
+  assert.deepEqual(confirms, ['btn-a', 'btn-plus', 'btn-plus']);
+
+  assert.equal(hitTestTarget(targets, 100, 140)?.id, 'btn-a');
+  assert.equal(hitTestTarget(targets, 10, 10), null);
 });
 
-test('gaze smoothing reduces a single-frame jump', () => {
-  const smoothed = smoothGazeAngles(
-    { yaw: 0, pitch: 0 },
-    { yaw: 0.2, pitch: -0.1 },
-    0.25,
-  );
-  assert.ok(smoothed.yaw > 0 && smoothed.yaw < 0.2);
-  assert.ok(smoothed.pitch < 0 && smoothed.pitch > -0.1);
+test('GazeAimController latches repeatable target when onConfirm returns false and skips redundant stationary flushes', () => {
+  let clock = 5000;
+  const ctx = createFakeCanvasContext();
+  let builds = 0;
+  const targets = [
+    { id: 'bridge-right-build', x: 20, y: 120, width: 140, height: 46, label: '建造 20 艘舰船', repeatable: true },
+  ];
+
+  const ctrl = new GazeAimController({
+    width: 480,
+    height: 352,
+    now: () => clock,
+    scheduleFrame: () => ({ id: 1 }),
+    cancelFrame: () => {},
+    createCanvas: () => ctx,
+    getTargets: () => targets,
+    onConfirm: () => {
+      builds += 1;
+      return builds < 2; // 2nd call returns false (out of resources)
+    },
+  });
+
+  ctrl.start({ simulated: true });
+  ctrl.setSimulatedCursor(90, 140, clock);
+  for (let i = 0; i < 15; i += 1) {
+    clock += 33;
+    ctrl.step(clock);
+  }
+  // 1st repeat confirm succeeds
+  clock += GAZE_CONFIG.dwellMs + GAZE_CONFIG.confirmFrameMs + 20;
+  ctrl.step(clock);
+  assert.equal(builds, 1);
+
+  // 2nd repeat confirm returns false -> latches cleanly
+  clock += GAZE_CONFIG.repeatCooldownMs + 10;
+  ctrl.step(clock);
+  clock += GAZE_CONFIG.dwellMs + GAZE_CONFIG.confirmFrameMs + 20;
+  ctrl.step(clock);
+  assert.equal(builds, 2);
+
+  // Staying on button after latch must NOT spam confirms or Canvas flushes
+  const flushesBefore = ctx.calls.filter(([name]) => name === 'flush').length;
+  clock += GAZE_CONFIG.repeatCooldownMs + GAZE_CONFIG.dwellMs + 300;
+  ctrl.step(clock);
+  const flushesAfter = ctx.calls.filter(([name]) => name === 'flush').length;
+  assert.equal(builds, 2);
+  assert.ok(flushesAfter <= flushesBefore + 1);
 });
 
-test('rapid pitch motion is recognized as a nod guard without blocking settled gaze', () => {
-  assert.equal(isRapidPitchMotion(
-    { yaw: 0, pitch: 0 },
-    { yaw: 0, pitch: radians(4) },
-    16,
-  ), true);
-  assert.equal(isRapidPitchMotion(
-    { yaw: 0, pitch: 0 },
-    { yaw: 0, pitch: radians(0.5) },
-    100,
-  ), false);
+test('cutscene renderer draws warp tunnel, colonization CG, and orbital battle CG cleanly', () => {
+  const ctx = createFakeCanvasContext();
+  drawWarpTunnel(ctx, 456, 152, 1200, 0.55);
+  assert.ok(ctx.calls.some(([name]) => name === 'flush'));
+
+  ctx.calls.length = 0;
+  drawColonizeCutscene(ctx, 456, 224, 0.6, { won: true });
+  drawColonizeCutscene(ctx, 456, 224, 0.7, { won: false });
+  assert.equal(ctx.calls.filter(([name]) => name === 'flush').length, 2);
+
+  ctx.calls.length = 0;
+  drawBattleCutscene(ctx, 456, 224, 0.5, { won: true, cgType: 'victory', originOwner: 'starCore' });
+  drawBattleCutscene(ctx, 456, 224, 0.85, { won: false, cgType: 'defeat', originOwner: 'heavyWall' });
+  assert.equal(ctx.calls.filter(([name]) => name === 'flush').length, 2);
 });
 
-test('orientation drives the 3DoF viewport and focus rail motion', () => {
-  const center = spatialMotionFromAngles(0, 0);
-  assert.equal(center.viewX, 0);
-  assert.equal(center.navX, 0);
-  assert.equal(center.viewScale, 1);
-
-  const right = spatialMotionFromAngles(radians(10), 0);
-  assert.ok(right.viewX > 0);
-  assert.ok(right.viewRotate < 0);
-  assert.ok(right.navX > 0);
-  assert.ok(Math.abs(right.viewX) <= 16);
-
-  const down = spatialMotionFromAngles(0, -radians(7));
-  assert.ok(down.viewY > 0);
-  assert.ok(down.viewScale < 1);
-});

@@ -2,11 +2,11 @@
   "name": "perseus-voyage-aiui-demo",
   "private": true,
   "type": "module",
-  "version": "0.2.0",
+  "version": "2.0.0",
   "scripts": {
     "check": "node scripts/validate-aiui.mjs",
     "preview": "node scripts/serve-preview.mjs",
-    "test": "node --test tests/engine.test.js tests/temple.test.js tests/gaze.test.js tests/gyroscope.test.js tests/page-focus.test.js"
+    "test": "node --test tests/engine.test.js tests/temple.test.js tests/gaze.test.js tests/bridge-spatial.test.js tests/starfield.test.js tests/voice.test.js tests/page-focus.test.js"
   }
 }
 
