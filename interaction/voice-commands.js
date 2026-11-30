@@ -162,6 +162,14 @@ export function parseVoiceCommand(rawText, context = {}) {
   }
 
   // Three-zone bridge & screen direct navigation
+  if (
+    normalized.includes('控制台')
+    || normalized.includes('总控台')
+    || normalized.includes('主界面')
+    || normalized.includes('回控制台')
+  ) {
+    return { type: 'nav-console', raw: rawText };
+  }
   if (normalized.includes('星图') || normalized.includes('展开星域') || normalized.includes('星域') || normalized.includes('看星球') || normalized.includes('地图')) {
     return { type: 'nav-starfield', raw: rawText };
   }

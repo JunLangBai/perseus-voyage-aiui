@@ -174,10 +174,17 @@ test('2.5D starfield exposes far/mid/near depth grading, in-bounds drop footprin
 
   for (const hudAsset of [
     'assets/hud/cockpit-frame.png',
-    'assets/hud/starfield-disc.png',
+    'assets/hud/starfield-disc-inner.png',
+    'assets/hud/starfield-disc-outer.png',
   ]) {
     const filePath = path.join(root, hudAsset);
     assert.ok(existsSync(filePath), `missing static HUD backdrop: ${hudAsset}`);
     assert.ok(statSync(filePath).size <= 8192, `HUD backdrop too large for Rokid Glasses: ${hudAsset}`);
   }
+
+  // Distinct spatial formations between inner and outer sectors so switching feels genuinely spatial.
+  const distinctPositions = model.innerNodes.filter(
+    (node, idx) => Math.abs(node.x - model.outerNodes[idx].x) > 15 || Math.abs(node.y - model.outerNodes[idx].y) > 15,
+  );
+  assert.ok(distinctPositions.length >= 3, 'inner and outer sectors must use distinct spatial formations');
 });

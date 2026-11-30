@@ -113,6 +113,37 @@
   animation: slide-in-left 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@keyframes panel-expand-in {
+  from {
+    opacity: 0.35;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.panel-expand-in {
+  transform-origin: center center;
+  animation: panel-expand-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Pseudo-3D Spatial Bridge Console Canvas Container */
+.bridge-console-screen {
+  position: relative;
+  width: 100%;
+  flex-shrink: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.bridge-console-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 /* Top Telemetry Row (height: 18px) */
 .telemetry-row {
   position: relative;
@@ -553,14 +584,14 @@
 
 /* Bridge Center (Starfield Command Hub) — exact vertical spacing for gaze-layout.js */
 .bridge-metrics-row {
-  height: 44px;
+  height: 40px;
   margin-top: 6px;
   display: grid;
   grid-template-columns: 1fr 1fr 1fr;
   align-items: center;
   gap: 6px;
   box-sizing: border-box;
-  padding: 4px 0;
+  padding: 2px 0;
   border-bottom: 1px solid var(--green-24);
   overflow: hidden;
 }
@@ -594,13 +625,13 @@
 }
 
 .bridge-objective-panel {
-  height: 54px;
+  height: 50px;
   margin-top: 6px;
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 2px;
-  padding: 4px 8px;
+  padding: 3px 8px;
   box-sizing: border-box;
   border: 1px solid var(--green-24);
   border-left: 3px solid var(--green-72);
@@ -641,7 +672,7 @@
 .bridge-hero-btn {
   width: 100%;
   height: 42px;
-  margin-top: 8px;
+  margin-top: 6px;
   font-size: 14px;
   line-height: 18px;
 }

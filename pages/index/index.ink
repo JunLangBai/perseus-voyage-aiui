@@ -1,7 +1,7 @@
 <script def>
 {
   "navigationBarTitleText": "英仙座远航",
-  "description": "Rokid AIUI 视线控制 / 镜腿操控双模独立架构与水平平移三区舰桥策略应用。"
+  "description": "Rokid AIUI 立体星轨全息舰桥控制台（V型双轴翼台 + 中央八角星盘全息仪 + 顶舱翼片，注视展开固定）与视线/镜腿双模策略应用。"
 }
 </script>
 
@@ -23,9 +23,15 @@ import {
   templeIntent,
 } from '../../interaction/temple.js';
 import {
+  BRIDGE_HUB_SCREEN,
+  isBridgeHub,
   isBridgeZone,
   normalizeBridgeZone,
 } from '../../interaction/bridge-spatial.js';
+import {
+  BridgeConsoleController,
+  getSlotByZone,
+} from '../../interaction/bridge-console.js';
 import {
   nextRecommendedPlanet,
   normalizeSectorIndex,
@@ -107,6 +113,7 @@ export default {
     screen: 'boot',
     layer: 'panel',
     transitionClass: 'slide-in-right',
+    isBridgeHub: false,
     isBridge: false,
     isStarfield: false,
     showTicker: false,
@@ -260,8 +267,11 @@ export default {
     this._renderedTickerAmbient = '';
     this._cachedGazeTargets = null;
     this._gazeTargetsDirty = true;
+    this._pendingCollapseZone = '';
+    this._liveConsoleMeta = null;
     this._cutscene = new CutscenePlayer({ frameMs: 48 });
     this._gaze = this.createGazeController();
+    this._bridgeConsole = this.createBridgeConsoleController();
     this._tts = this.createTtsController();
     this._voiceListen = this.createVoiceListenController();
 
@@ -280,7 +290,7 @@ export default {
     } else if (this._game.fleet.expedition) {
       this._resumeScreen = 'travel';
     } else {
-      this._resumeScreen = 'bridge-left';
+      this._resumeScreen = BRIDGE_HUB_SCREEN;
     }
 
     const loadPatch = {
@@ -296,8 +306,7 @@ export default {
 
     this._bootTimer = setTimeout(() => {
       this._bootTimer = null;
-      this.setData({ screen: 'menu', transitionClass: 'slide-in-right' });
-      this.renderAll();
+      this.renderAll(Date.now(), { screen: 'menu', transitionClass: 'slide-in-right' });
       this.syncControlModeRuntime();
     }, 650);
   },
@@ -306,10 +315,12 @@ export default {
     this.startClock();
     this.refreshFromClock();
     this.syncControlModeRuntime();
+    this.syncBridgeConsoleRuntime();
     this.syncCutsceneRuntime();
   },
 
   onHide() {
+    this.stopBridgeConsole();
     this.stopCutscene();
     this.stopGazeMode();
     this.stopVoiceResources();
@@ -319,6 +330,7 @@ export default {
   },
 
   onUnload() {
+    this.stopBridgeConsole();
     this.stopCutscene();
     this.stopGazeMode();
     this.stopVoiceResources();
@@ -454,6 +466,83 @@ export default {
     }
   },
 
+  createBridgeConsoleController() {
+    return new BridgeConsoleController({
+      width: Number(this.data.viewportWidth) || 456,
+      height: Number(this.data.viewportHeight) || 316,
+      createCanvas: () => (typeof wx !== 'undefined' && typeof wx.createCanvasContext === 'function'
+        ? wx.createCanvasContext('bridgeConsoleCanvas')
+        : null),
+      getViewModel: () => (this._liveConsoleMeta ? { ...this.data, ...this._liveConsoleMeta } : this.data),
+      onFocusChange: (targetId, slot) => this.handleConsoleFocusChange(targetId, slot),
+      onConfirm: (targetId, slot) => this.handleConsoleConfirm(targetId, slot),
+    });
+  },
+
+  ensureBridgeConsole() {
+    if (!this._bridgeConsole) {
+      this._bridgeConsole = this.createBridgeConsoleController();
+    }
+    return this._bridgeConsole;
+  },
+
+  stopBridgeConsole(options = {}) {
+    if (this._bridgeConsole) {
+      this._bridgeConsole.stop(options);
+    }
+  },
+
+  syncBridgeConsoleRuntime() {
+    if (this.data.screen !== BRIDGE_HUB_SCREEN) {
+      this.stopBridgeConsole();
+      return;
+    }
+    const consoleCtrl = this.ensureBridgeConsole();
+    const width = Number(this.data.viewportWidth) || 456;
+    const height = Number(this.data.viewportHeight) || 316;
+    const isGaze = this.isGazeControlActive();
+    const collapseFromZone = this._pendingCollapseZone || '';
+    this._pendingCollapseZone = '';
+
+    consoleCtrl.setViewport(width, height);
+    consoleCtrl.start({
+      isGazeMode: isGaze,
+      initialYaw: isGaze && this._gaze ? this._gaze.yaw : 0,
+      initialPitch: isGaze && this._gaze ? this._gaze.pitch : 0,
+      initialFocusId: this._focusTargetId || 'bridge-hub-center',
+      collapseFromZone,
+    });
+  },
+
+  handleConsoleFocusChange(targetId, slot) {
+    if (!this.isGazeControlActive() || this.data.screen !== BRIDGE_HUB_SCREEN) return;
+    const nextId = targetId || '';
+    const label = slot
+      ? (slot.kind === 'panel' ? `展开 ${slot.ordinal} ${slot.title}` : slot.title)
+      : '';
+    const patch = {
+      gazeFocusId: nextId,
+      gazeFocusLabel: label,
+      focusTargetId: nextId,
+      focusTargetLabel: label || '转头瞄准星盘、翼台或顶舱入口',
+      focusPosition: nextId ? '锁定' : '环视',
+      reticleLocked: Boolean(nextId),
+    };
+    const delta = diffStatePatch(this.data, patch);
+    if (delta) {
+      this.setData(delta);
+    }
+  },
+
+  handleConsoleConfirm(targetId, slot) {
+    if (!this.isGazeControlActive() || this.data.screen !== BRIDGE_HUB_SCREEN || !targetId) return false;
+    if (slot && slot.kind === 'panel' && slot.zone) {
+      this.goBridgeZone(this.datasetEvent({ zone: slot.zone }));
+      return true;
+    }
+    return this.activateTargetById(targetId, { fromGaze: true });
+  },
+
   createGazeController() {
     const viewport = this._viewport || DEFAULT_VIEWPORT;
     return new GazeAimController({
@@ -464,6 +553,12 @@ export default {
         ? wx.createCanvasContext('gazeCanvas')
         : null),
       isInteractive: () => this.data.screen !== 'boot' && this.data.screen !== 'battle',
+      isExternalCanvas: () => this.data.screen === BRIDGE_HUB_SCREEN,
+      onPoseUpdate: (yaw, pitch) => {
+        if (this.data.screen === BRIDGE_HUB_SCREEN && this._bridgeConsole?.active) {
+          this._bridgeConsole.setGazeAngles(yaw, pitch);
+        }
+      },
       getTargets: () => this.getCurrentGazeTargets(),
       onModeChange: (mode, sensorKind) => this.handleGazeModeChange(mode, sensorKind),
       onFocusChange: (targetId, target) => this.handleGazeFocusChange(targetId, target),
@@ -509,7 +604,7 @@ export default {
 
   handleGazeModeChange(mode, sensorKind = '') {
     if (mode === 'starting') {
-      this.setData({
+      this.renderAll(Date.now(), {
         gazeStarting: true,
         gazeActive: false,
         gazeFallback: false,
@@ -517,12 +612,11 @@ export default {
         gazeMode: false,
         spatialActive: false,
       });
-      this.renderAll();
       return;
     }
     if (mode === 'active') {
       this._gazeFallbackNotified = false;
-      this.setData({
+      this.renderAll(Date.now(), {
         gazeStarting: false,
         gazeActive: true,
         gazeFallback: false,
@@ -530,28 +624,27 @@ export default {
         gazeMode: true,
         spatialActive: true,
       });
-      this.renderAll();
       return;
     }
     if (mode === 'fallback') {
-      this.setData({
+      this.renderAll(Date.now(), {
         ...neutralSpatialPatch(),
         gazeStarting: false,
         gazeFallback: true,
         gazeFocusId: '',
         gazeFocusLabel: '',
       });
-      this.renderAll();
+      this.syncBridgeConsoleRuntime();
       return;
     }
-    this.setData({
+    this.renderAll(Date.now(), {
       ...neutralSpatialPatch(),
       gazeStarting: false,
       gazeFallback: false,
       gazeFocusId: '',
       gazeFocusLabel: '',
     });
-    this.renderAll();
+    this.syncBridgeConsoleRuntime();
   },
 
   handleGazeFocusChange(targetId, target) {
@@ -597,14 +690,13 @@ export default {
     const controller = this.ensureGazeController();
     if (mode === 'temple') {
       controller.stop();
-      this.setData({
+      this.renderAll(Date.now(), {
         ...neutralSpatialPatch(),
         gazeStarting: false,
         gazeFallback: false,
         gazeFocusId: '',
         gazeFocusLabel: '',
       });
-      this.renderAll();
       return false;
     }
     const viewport = normalizeViewport(
@@ -634,19 +726,33 @@ export default {
     this.stopGazeMode();
   },
 
-  notifyGazeTransition() {
+  notifyGazeTransition(nextScreen = this.data.screen, prevScreen = this.data.screen) {
     this.invalidateGazeTargets();
     if (this._gaze && this._gaze.active) {
-      this._gaze.requireMove();
-    }
-    if (this.data.gazeFocusId) {
-      this.setData({ gazeFocusId: '', gazeFocusLabel: '' });
+      if (nextScreen !== prevScreen) {
+        if (prevScreen === BRIDGE_HUB_SCREEN && nextScreen !== BRIDGE_HUB_SCREEN) {
+          this._gaze.saveHubAnchor();
+        }
+        if (nextScreen === BRIDGE_HUB_SCREEN) {
+          this._gaze.enterHubSpace();
+        } else if (nextScreen !== 'boot' && nextScreen !== 'battle') {
+          this._gaze.enterModuleCenter();
+        } else {
+          this._gaze.requireMove();
+        }
+      } else {
+        this._gaze.requireMove();
+      }
     }
   },
 
   recenterSpatial() {
     if (this._gaze && this._gaze.active) {
       this._gaze.recenter();
+      if (this.data.screen === BRIDGE_HUB_SCREEN && this._bridgeConsole?.active) {
+        this._bridgeConsole.setGazeAngles(0, 0);
+        this._bridgeConsole.requireMove();
+      }
       this.showToast('视线准星已校准回正。');
       return;
     }
@@ -783,10 +889,10 @@ export default {
     return false;
   },
 
-  focusContextKey(screen = this.data.screen) {
-    if (screen === 'planet') return `planet:${this.data.selectedPlanetId || ''}`;
-    if (screen === 'mail-detail') return `mail-detail:${this.data.activeEventId || ''}`;
-    if (screen === 'starfield') return `starfield:${normalizeSectorIndex(this.data.starfieldSector)}`;
+  focusContextKey(screen = this.data.screen, state = this.data) {
+    if (screen === 'planet') return `planet:${state.selectedPlanetId || ''}`;
+    if (screen === 'mail-detail') return `mail-detail:${state.activeEventId || ''}`;
+    if (screen === 'starfield') return `starfield:${normalizeSectorIndex(state.starfieldSector)}`;
     return screen || 'boot';
   },
 
@@ -799,6 +905,8 @@ export default {
       requestReset: () => this.requestReset(),
       requestExit: () => this.requestExit(),
       startColony: ({ planetId }) => this.startColony(this.datasetEvent({ planetId })),
+      expandBridgeZone: ({ zone }) => this.expandBridgeZone(this.datasetEvent({ zone })),
+      goBridgeConsole: ({ fromZone }) => this.goBridgeConsole(this.datasetEvent({ fromZone })),
       goBridgeZone: ({ zone }) => this.goBridgeZone(this.datasetEvent({ zone })),
       goMenu: () => this.goMenu(),
       goStarfield: () => this.goStarfield(),
@@ -825,18 +933,18 @@ export default {
     };
   },
 
-  getFocusTargets() {
+  getFocusTargets(state = this.data) {
     return buildFocusTargets(
-      this.data.screen,
+      state.screen,
       this._game,
-      this.data,
+      state,
       this.getFocusActions(),
     );
   },
 
-  resolveFocus(screen = this.data.screen) {
-    const targets = this.getFocusTargets();
-    const contextKey = this.focusContextKey(screen);
+  resolveFocus(screen = this.data.screen, state = this.data) {
+    const targets = this.getFocusTargets(state);
+    const contextKey = this.focusContextKey(screen, state);
     const contextChanged = contextKey !== this._focusContextKey;
     let index = findFocusIndex(targets, this._focusTargetId);
 
@@ -868,6 +976,9 @@ export default {
     this._focusIndex = nextIndex;
     this._focusTargetId = nextTarget.id;
     this.renderAll();
+    if (this.data.screen === BRIDGE_HUB_SCREEN && this._bridgeConsole?.active) {
+      this._bridgeConsole.setTempleFocus(nextTarget.id);
+    }
   },
 
   activateTargetById(targetId, options = {}) {
@@ -938,8 +1049,33 @@ export default {
     }
 
     const screen = this.data.screen;
+    if (screen === BRIDGE_HUB_SCREEN) {
+      if (this._bridgeConsole?.transition) {
+        return;
+      }
+      if (!shouldPersist) {
+        const claimWindow = Game.getClaimWindow(this._game, now);
+        const autoHarvestStatus = claimWindow.ready
+          ? '可结算产出等待自动入库'
+          : `${Math.max(1, Math.ceil(claimWindow.nextClaimMs / 1000))} 秒后自动收获`;
+        const travelData = this._game.fleet?.expedition
+          ? buildTravelData(this._game, this._game.fleet.expedition, now)
+          : null;
+        this._liveConsoleMeta = {
+          claimReady: claimWindow.ready,
+          autoHarvestStatus,
+          travelData,
+          hasActiveExpedition: Boolean(this._game.fleet?.expedition),
+        };
+        if (this._bridgeConsole?.active) {
+          this._bridgeConsole.markDirty();
+        }
+        return;
+      }
+    }
     const needsTickRender = shouldPersist
       || screen === 'travel'
+      || screen === BRIDGE_HUB_SCREEN
       || screen === 'bridge-left'
       || (screen === 'bridge-center' && Boolean(this._game.fleet?.expedition));
     if (needsTickRender) {
@@ -962,39 +1098,54 @@ export default {
     }, 2400);
   },
 
-  setScreen(screen, direction = 'forward') {
+  setScreen(screen, direction = 'forward', extraPatch = null) {
+    const prevScreen = this.data.screen;
     if (screen !== 'mail-detail') {
       this.stopMailNarration();
     }
     if (screen !== 'travel' && screen !== 'battle') {
       this.stopCutscene();
     }
-    if (isBridgeZone(screen) && this.autoHarvest(Date.now()).ok) {
+    if (screen !== BRIDGE_HUB_SCREEN) {
+      this.stopBridgeConsole({ skipClear: true });
+    }
+    if ((isBridgeHub(screen) || isBridgeZone(screen)) && this.autoHarvest(Date.now()).ok) {
       this.persist();
     }
-    if (isBridgeZone(screen)) {
+    if (isBridgeHub(screen) || isBridgeZone(screen)) {
       this._resumeScreen = screen;
     }
-    this.notifyGazeTransition();
-    this.setData({
+    this.notifyGazeTransition(screen, prevScreen);
+    this.renderAll(Date.now(), {
+      ...(extraPatch || {}),
       screen,
       activeNav: screen,
-      transitionClass: direction === 'back' ? 'slide-in-left' : 'slide-in-right',
+      transitionClass: direction === 'expand'
+        ? 'panel-expand-in'
+        : direction === 'back'
+          ? 'slide-in-left'
+          : 'slide-in-right',
       returnArmed: false,
       resetArmed: false,
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
+    this.syncBridgeConsoleRuntime();
     this.syncCutsceneRuntime();
   },
 
   continueFromMenu(event) {
     if (this.shouldIgnoreNativeTap(event)) return;
-    let screen = this._resumeScreen || (this._game.started ? 'bridge-left' : 'opening');
+    let screen = this._resumeScreen || (this._game.started ? BRIDGE_HUB_SCREEN : 'opening');
     if (screen === 'travel' && !this._game?.fleet?.expedition) {
-      screen = 'bridge-center';
+      screen = BRIDGE_HUB_SCREEN;
     }
     if (screen === 'result' && !this._selectedResult && !this._game?.lastBattleResult) {
-      screen = 'bridge-center';
+      screen = BRIDGE_HUB_SCREEN;
+    }
+    if (isBridgeHub(screen)) {
+      this.goBridgeConsole();
+      return;
     }
     if (isBridgeZone(screen)) {
       this.goBridgeZone(this.datasetEvent({ zone: screen }));
@@ -1009,7 +1160,7 @@ export default {
 
   goMenu(event) {
     if (this.shouldIgnoreNativeTap(event)) return;
-    if (isBridgeZone(this.data.screen)) {
+    if (isBridgeHub(this.data.screen) || isBridgeZone(this.data.screen)) {
       this._resumeScreen = this.data.screen;
     }
     this.setScreen('menu', 'back');
@@ -1036,20 +1187,21 @@ export default {
 
     if (nextMode === 'temple') {
       this.stopGazeMode();
-      this.setData({
+      this.renderAll(Date.now(), {
         ...neutralSpatialPatch(),
         gazeStarting: false,
         gazeFallback: false,
         gazeFocusId: '',
         gazeFocusLabel: '',
       });
-      this.renderAll();
+      this.syncBridgeConsoleRuntime();
       this.showToast('已切换为镜腿操控：全程由镜腿上下滑与单击操作。');
       return;
     }
 
     const started = this.syncControlModeRuntime();
     this.renderAll();
+    this.syncBridgeConsoleRuntime();
     this.showToast(started
       ? '已切换为视线控制：转头瞄准目标停留一圈即可确认。'
       : '当前设备无可用传感器，暂由镜腿操控接管。');
@@ -1115,37 +1267,44 @@ export default {
     }
   },
 
-  renderAll(now = Date.now()) {
+  renderAll(now = Date.now(), extraPatch = null) {
     if (!this._game) return;
+    this._liveConsoleMeta = null;
     this.invalidateGazeTargets();
-    const focus = this.resolveFocus(this.data.screen);
+    const baseState = extraPatch ? { ...this.data, ...extraPatch } : this.data;
+    const screen = baseState.screen;
+    const focus = this.resolveFocus(screen, baseState);
     const patch = buildPageViewModel(
       this._game,
       {
-        ...this.data,
+        ...baseState,
         selectedResult: this._selectedResult,
       },
       focus,
       now,
     );
-    if (this.data.screen === 'starfield' && !patch.focusedPlanetId && patch.starfieldTargetCard) {
+    if (screen === 'starfield' && !patch.focusedPlanetId && patch.starfieldTargetCard) {
       this._defaultStarfieldCard = patch.starfieldTargetCard;
     }
     if (this._renderedTickerAmbient !== this._ambientTickerText) {
       patch.tickerText = this._ambientTickerText;
       this._renderedTickerAmbient = this._ambientTickerText;
     }
-    if (this.data.screen === 'expedition' && this.data.expeditionTarget) {
+    if (screen === 'expedition' && baseState.expeditionTarget) {
       const inv = buildInvestmentView(
         this._game,
-        this.data.expeditionTarget.id,
-        this.data.investment,
+        baseState.expeditionTarget.id,
+        baseState.investment,
       );
       if (inv) Object.assign(patch, inv);
     }
-    const delta = diffStatePatch(this.data, patch);
+    const merged = extraPatch ? { ...extraPatch, ...patch } : patch;
+    const delta = diffStatePatch(this.data, merged);
     if (delta) {
       this.setData(delta);
+    }
+    if (this.data.screen === BRIDGE_HUB_SCREEN && this._bridgeConsole?.active) {
+      this._bridgeConsole.markDirty();
     }
   },
 
@@ -1162,6 +1321,42 @@ export default {
     }
   },
 
+  goBridgeConsole(event) {
+    if (this.shouldIgnoreNativeTap(event)) return;
+    if (!this._game || !this._game.started) {
+      this.setScreen('opening', 'forward');
+      return;
+    }
+    const rawFrom = typeof event === 'string'
+      ? event
+      : (eventDataset(event).fromZone || (isBridgeZone(this.data.screen) ? this.data.screen : ''));
+    const fromZone = isBridgeZone(rawFrom) ? rawFrom : '';
+    this._pendingCollapseZone = fromZone;
+    this._focusContextKey = '';
+    const slot = fromZone ? getSlotByZone(fromZone) : null;
+    this._focusTargetId = slot ? slot.id : 'bridge-hub-center';
+    this.setScreen(BRIDGE_HUB_SCREEN, 'back');
+  },
+
+  expandBridgeZone(event) {
+    if (this.shouldIgnoreNativeTap(event)) return;
+    const rawZone = typeof event === 'string' ? event : eventDataset(event).zone;
+    const zone = normalizeBridgeZone(rawZone, 'bridge-center');
+    const slot = getSlotByZone(zone);
+    if (
+      this.data.screen === BRIDGE_HUB_SCREEN
+      && slot
+      && this._bridgeConsole?.active
+      && this._bridgeConsole?.context
+    ) {
+      this._bridgeConsole.triggerExpand(slot.id, () => {
+        this.goBridgeZone(this.datasetEvent({ zone }));
+      });
+      return;
+    }
+    this.goBridgeZone(this.datasetEvent({ zone }));
+  },
+
   goBridgeZone(event) {
     if (this.shouldIgnoreNativeTap(event)) return;
     const rawZone = typeof event === 'string' ? event : eventDataset(event).zone;
@@ -1169,22 +1364,28 @@ export default {
       this.goMenu();
       return;
     }
+    if (rawZone === BRIDGE_HUB_SCREEN) {
+      this.goBridgeConsole();
+      return;
+    }
+    let extraPatch = null;
     if (this.data.screen === 'result') {
       if (this._game?.lastBattleResult) {
         this._game = Game.acknowledgeBattleResult(this._game);
         this.persist();
       }
       this._selectedResult = null;
-      this.setData({ resultData: null });
+      extraPatch = { resultData: null };
     }
     if (!this._game || !this._game.started) {
-      this.setScreen('opening', 'forward');
+      this.setScreen('opening', 'forward', extraPatch);
       return;
     }
-    const zone = normalizeBridgeZone(rawZone, 'bridge-left');
+    const zone = normalizeBridgeZone(rawZone, 'bridge-center');
+    const fromHub = this.data.screen === BRIDGE_HUB_SCREEN;
     this._focusTargetId = '';
     this._focusContextKey = '';
-    this.setScreen(zone, isBridgeZone(this.data.screen) ? 'forward' : 'back');
+    this.setScreen(zone, fromHub ? 'expand' : 'back', extraPatch);
   },
 
   goOverview(event) {
@@ -1204,14 +1405,16 @@ export default {
       : eventDataset(event).sector;
     const sector = normalizeSectorIndex(raw);
     if (sector === this.data.starfieldSector && this.data.screen === 'starfield') return;
-    this.notifyGazeTransition();
+    const prevScreen = this.data.screen;
+    this.notifyGazeTransition('starfield', prevScreen);
     this._focusTargetId = '';
     this._focusContextKey = '';
-    this.setData({
+    this.renderAll(Date.now(), {
       starfieldSector: sector,
       focusedPlanetId: '',
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
   },
 
   goStarfield(event) {
@@ -1220,26 +1423,29 @@ export default {
       this.showToast('先选择第一颗殖民地。');
       return;
     }
+    const prevScreen = this.data.screen;
     const requestedId = typeof event === 'string'
       ? event
       : (eventDataset(event).planetId || '');
     const anchorPlanet = PLANET_BY_ID[requestedId]
-      || (this.data.screen === 'planet' ? PLANET_BY_ID[this.data.selectedPlanetId] : null)
+      || (prevScreen === 'planet' ? PLANET_BY_ID[this.data.selectedPlanetId] : null)
       || nextRecommendedPlanet(this._game, PLANETS)
       || PLANETS[0];
     const sector = planetSectorIndex(anchorPlanet.id);
+    this.stopBridgeConsole({ skipClear: true });
     this._focusContextKey = '';
     this._focusTargetId = `star-planet-${anchorPlanet.id}`;
-    this.notifyGazeTransition();
-    this.setData({
+    this.notifyGazeTransition('starfield', prevScreen);
+    this.renderAll(Date.now(), {
       screen: 'starfield',
       activeNav: 'starfield',
-      transitionClass: this.data.screen === 'planet' ? 'slide-in-left' : 'slide-in-right',
+      transitionClass: prevScreen === 'planet' ? 'slide-in-left' : 'slide-in-right',
       starfieldSector: sector,
       focusedPlanetId: anchorPlanet.id,
       returnArmed: false,
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
   },
 
   goMap(event) {
@@ -1252,40 +1458,50 @@ export default {
       this.showToast('先选择第一颗殖民地。');
       return;
     }
-    this.notifyGazeTransition();
-    this.setData({
+    const prevScreen = this.data.screen;
+    this.stopBridgeConsole({ skipClear: true });
+    this.notifyGazeTransition('mail', prevScreen);
+    this.renderAll(Date.now(), {
       screen: 'mail',
       activeNav: 'mail',
       activeEventId: '',
       transitionClass: 'slide-in-right',
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
   },
 
   goTravel(event) {
     if (this.shouldIgnoreNativeTap(event)) return;
     if (!this._game?.fleet?.expedition) return;
-    this.notifyGazeTransition();
-    this.setData({
+    const prevScreen = this.data.screen;
+    const now = Date.now();
+    this.stopBridgeConsole({ skipClear: true });
+    this.notifyGazeTransition('travel', prevScreen);
+    this.renderAll(now, {
       screen: 'travel',
       activeNav: 'travel',
       transitionClass: 'slide-in-right',
-      travelData: buildTravelData(this._game, this._game.fleet.expedition, Date.now()),
+      travelData: buildTravelData(this._game, this._game.fleet.expedition, now),
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
     this.syncCutsceneRuntime();
   },
 
   goTrade(event) {
     if (this.shouldIgnoreNativeTap(event)) return;
     if (!this._game.started) return;
-    this.notifyGazeTransition();
-    this.setData({
+    const prevScreen = this.data.screen;
+    this.stopBridgeConsole({ skipClear: true });
+    this.notifyGazeTransition('trade', prevScreen);
+    this.renderAll(Date.now(), {
       screen: 'trade',
       activeNav: 'trade',
       transitionClass: 'slide-in-right',
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
   },
 
   startColony(event) {
@@ -1299,15 +1515,12 @@ export default {
     this._game = result.state;
     this.autoHarvest(Date.now());
     this.persist();
-    this._resumeScreen = 'bridge-left';
-    this.notifyGazeTransition();
-    this.setData({
-      screen: 'bridge-left',
-      activeNav: 'bridge-left',
-      transitionClass: 'slide-in-right',
-    });
+    this._resumeScreen = BRIDGE_HUB_SCREEN;
+    this._pendingCollapseZone = '';
+    this._focusTargetId = 'bridge-hub-center';
+    this._focusContextKey = '';
+    this.setScreen(BRIDGE_HUB_SCREEN, 'forward');
     this.showToast(result.message);
-    this.renderAll();
   },
 
   claimOutput() {
@@ -1385,15 +1598,18 @@ export default {
     if (this.shouldIgnoreNativeTap(event)) return;
     const planetId = eventDataset(event).planetId;
     if (!PLANET_BY_ID[planetId]) return;
-    this.notifyGazeTransition();
-    this.setData({
+    const prevScreen = this.data.screen;
+    this.stopBridgeConsole({ skipClear: true });
+    this.notifyGazeTransition('planet', prevScreen);
+    this.renderAll(Date.now(), {
       screen: 'planet',
       selectedPlanetId: planetId,
       activeNav: 'planet',
       transitionClass: 'slide-in-right',
       returnArmed: false,
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
   },
 
   openColonize(event) {
@@ -1403,14 +1619,16 @@ export default {
       this.showToast('该行星不需要殖民。');
       return;
     }
-    this.notifyGazeTransition();
-    this.setData({
+    const prevScreen = this.data.screen;
+    this.notifyGazeTransition('colonize', prevScreen);
+    this.renderAll(Date.now(), {
       screen: 'colonize',
       colonizeTarget: { id: planet.id, name: planet.name },
       activeNav: 'colonize',
       transitionClass: 'slide-in-right',
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
   },
 
   confirmColonize(event) {
@@ -1425,20 +1643,19 @@ export default {
     this._game = result.state;
     this.persist();
     this._selectedResult = result.result;
-    this.setData({
-      colonizeTarget: null,
-      selectedPlanetId: targetId,
-    });
-    this.showColonizeCutscene();
+    this.showColonizeCutscene({ colonizeTarget: null, selectedPlanetId: targetId });
   },
 
-  showColonizeCutscene() {
+  showColonizeCutscene(extraPatch = null) {
     if (!this._selectedResult) return;
+    const prevScreen = this.data.screen;
+    this.stopBridgeConsole({ skipClear: true });
     this.stopMailNarration();
     this.clearBattleTimer();
-    this.notifyGazeTransition();
+    this.notifyGazeTransition('battle', prevScreen);
     const result = this._selectedResult;
-    this.setData({
+    this.renderAll(Date.now(), {
+      ...(extraPatch || {}),
       screen: 'battle',
       transitionClass: 'slide-in-right',
       battleKind: 'colonize',
@@ -1449,8 +1666,9 @@ export default {
       battleSubtitle: result.won
         ? `${result.targetName} · 投入 ${result.investment} 舰转化殖民设施`
         : `${result.targetName} · 强行着陆折损 ${result.lostShips} 舰`,
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
     this.syncCutsceneRuntime();
     this._battleTimer = setTimeout(() => {
       this.openResult();
@@ -1471,18 +1689,21 @@ export default {
       this.showToast('该行星不是军事目标。');
       return;
     }
+    const prevScreen = this.data.screen;
     const max = Game.getMaxInvestment(this._game);
     const preferred = Math.min(planet.recommended, max);
-    this.notifyGazeTransition();
-    this.setData({
+    this.stopBridgeConsole({ skipClear: true });
+    this.notifyGazeTransition('expedition', prevScreen);
+    this.renderAll(Date.now(), {
       screen: 'expedition',
       selectedPlanetId: planetId,
       expeditionTarget: { id: planet.id, name: planet.name },
       investment: preferred,
       activeNav: 'expedition',
       transitionClass: 'slide-in-right',
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
   },
 
   adjustInvestment(event) {
@@ -1515,18 +1736,21 @@ export default {
       this.showToast(result.message);
       return;
     }
+    const prevScreen = this.data.screen;
+    const now = Date.now();
     this._game = result.state;
     this.persist();
     const targetName = this.data.expeditionTarget.name;
-    this.notifyGazeTransition();
-    this.setData({
+    this.notifyGazeTransition('travel', prevScreen);
+    this._resumeScreen = 'travel';
+    this.renderAll(now, {
       screen: 'travel',
       activeNav: 'travel',
       transitionClass: 'slide-in-right',
-      travelData: buildTravelData(this._game, result.expedition, Date.now()),
+      travelData: buildTravelData(this._game, result.expedition, now),
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this._resumeScreen = 'travel';
-    this.renderAll();
     this.syncCutsceneRuntime();
     this.showToast(result.message);
     this.ensureTts().speakImmediate(
@@ -1537,11 +1761,13 @@ export default {
 
   showBattle() {
     if (!this._selectedResult) return;
+    const prevScreen = this.data.screen;
+    this.stopBridgeConsole({ skipClear: true });
     this.stopMailNarration();
     this.clearBattleTimer();
-    this.notifyGazeTransition();
+    this.notifyGazeTransition('battle', prevScreen);
     const result = this._selectedResult;
-    this.setData({
+    this.renderAll(Date.now(), {
       screen: 'battle',
       transitionClass: 'slide-in-right',
       battleKind: 'battle',
@@ -1550,8 +1776,9 @@ export default {
       battleTargetName: result.targetName,
       battleTitle: result.title,
       battleSubtitle: `${result.targetName} · 投入 ${result.investment} / 战损 ${result.lostShips}`,
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
     this.syncCutsceneRuntime();
     this._battleTimer = setTimeout(() => {
       this.openResult();
@@ -1559,18 +1786,20 @@ export default {
   },
 
   openResult() {
+    const prevScreen = this.data.screen;
     this.clearBattleTimer();
     this.stopCutscene();
-    this.notifyGazeTransition();
+    this.notifyGazeTransition('result', prevScreen);
     this._resumeScreen = 'bridge-center';
-    this.setData({
+    this.renderAll(Date.now(), {
       screen: 'result',
       transitionClass: 'slide-in-right',
       resultData: this._selectedResult
         ? resultModel(this._selectedResult, this._game)
         : this.data.resultData,
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
     if (this._selectedResult) {
       this.ensureTts().speakImmediate(
         0,
@@ -1589,15 +1818,13 @@ export default {
     const finished = this._selectedResult;
     this._selectedResult = null;
     this._resumeScreen = 'bridge-center';
-    this.setData({ resultData: null });
     if (finished && finished.kind === 'colonize' && finished.targetId && PLANET_BY_ID[finished.targetId]) {
-      this.setData({ selectedPlanetId: finished.targetId });
-      this.setScreen('planet', 'back');
+      this.setScreen('planet', 'back', { resultData: null, selectedPlanetId: finished.targetId });
       return;
     }
     this._focusTargetId = '';
     this._focusContextKey = '';
-    this.setScreen('bridge-center', 'back');
+    this.setScreen('bridge-center', 'back', { resultData: null });
   },
 
   openMailEvent(event) {
@@ -1605,18 +1832,21 @@ export default {
     const eventId = eventDataset(event).eventId;
     const mail = this._game.pendingEvents.find((item) => item.id === eventId);
     if (!mail) return;
+    const prevScreen = this.data.screen;
     this.stopMailNarration();
-    this.notifyGazeTransition();
+    this.notifyGazeTransition('mail-detail', prevScreen);
     this._focusTargetId = 'mail-option-0';
     this._focusContextKey = '';
-    this.setData({
+    this.renderAll(Date.now(), {
       screen: 'mail-detail',
       activeEventId: eventId,
       activeEvent: mail,
       selectedOptionIndex: -1,
       activeNav: 'mail',
       transitionClass: 'slide-in-right',
-    }, () => this.renderAll());
+      gazeFocusId: '',
+      gazeFocusLabel: '',
+    });
     if (this._game?.settings?.ttsMode === 'full' && mail.ttsText) {
       this.ensureTts().speakInterruptible(mail.ttsText, { voice: mail.voice, manual: false });
     }
@@ -1628,6 +1858,7 @@ export default {
     const activeEvent = this.data.activeEvent;
     if (!activeEvent || !activeEvent.options[index]) return;
     const chosenOption = activeEvent.options[index];
+    const prevScreen = this.data.screen;
     this.stopMailNarration();
     const result = Game.chooseEvent(this._game, activeEvent.id, index, Date.now());
     if (!result.ok) {
@@ -1636,15 +1867,16 @@ export default {
     }
     this._game = result.state;
     this.persist();
-    this.notifyGazeTransition();
-    this.setData({
+    this.notifyGazeTransition('mail', prevScreen);
+    this.renderAll(Date.now(), {
       screen: 'mail',
       activeEventId: '',
       activeEvent: null,
       selectedOptionIndex: -1,
       transitionClass: 'slide-in-left',
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this.renderAll();
     this.showToast(result.message);
     if (options.fromVoiceCommand) {
       this.ensureTts().speakImmediate(2, `已执行${chosenOption.label}。`, { fromVoiceCommand: true });
@@ -1694,13 +1926,17 @@ export default {
       this.showToast('再次确认：将清空当前存档。');
       return;
     }
+    const prevScreen = this.data.screen;
     Game.resetSavedState(localStorage);
+    this.stopBridgeConsole({ skipClear: true });
     this.stopCutscene();
     this.clearBattleTimer();
     this._game = Game.createDefaultState(Date.now());
     this._selectedResult = null;
-    this.notifyGazeTransition();
-    this.setData({
+    this._gaze?.resetHubAnchor?.();
+    this.notifyGazeTransition('opening', prevScreen);
+    this._resumeScreen = 'opening';
+    this.renderAll(Date.now(), {
       screen: 'opening',
       selectedPlanetId: '',
       expeditionTarget: null,
@@ -1709,9 +1945,9 @@ export default {
       travelData: null,
       resultData: null,
       transitionClass: 'slide-in-right',
+      gazeFocusId: '',
+      gazeFocusLabel: '',
     });
-    this._resumeScreen = 'opening';
-    this.renderAll();
     this.syncControlModeRuntime();
     this.showToast('存档已重置。');
   },
@@ -1733,14 +1969,15 @@ export default {
     if (screen === 'boot' || screen === 'menu' || screen === 'battle') return;
     this.stopMailNarration();
     if (screen === 'mail-detail') {
-      this.notifyGazeTransition();
-      this.setData({
+      this.notifyGazeTransition('mail', screen);
+      this.renderAll(Date.now(), {
         screen: 'mail',
         activeEventId: '',
         selectedOptionIndex: -1,
         transitionClass: 'slide-in-left',
+        gazeFocusId: '',
+        gazeFocusLabel: '',
       });
-      this.renderAll();
       return;
     }
     if (screen === 'mail') {
@@ -1771,12 +2008,16 @@ export default {
       this.finishResult();
       return;
     }
-    if (isBridgeZone(screen) || screen === 'opening') {
-      if (isBridgeZone(screen)) this._resumeScreen = screen;
+    if (isBridgeZone(screen)) {
+      this.goBridgeConsole(screen);
+      return;
+    }
+    if (isBridgeHub(screen) || screen === 'opening') {
+      if (isBridgeHub(screen)) this._resumeScreen = screen;
       this.setScreen('menu', 'back');
       return;
     }
-    this.goBridgeZone('bridge-left');
+    this.goBridgeConsole();
   },
 
   onHeadGesture() {
@@ -1919,6 +2160,10 @@ export default {
       this.claimOutput();
       return true;
     }
+    if (command.type === 'nav-console') {
+      this.goBridgeConsole();
+      return true;
+    }
     if (command.type === 'nav-starfield') {
       this.goStarfield();
       return true;
@@ -2044,7 +2289,7 @@ export default {
           <text class="screen-title">建立第一座殖民地</text>
           <text class="screen-kicker">选择初始据点</text>
         </view>
-        <text class="screen-copy opening-copy-bar">{{isGazeControl ? '瞄准初始行星停留一圈确认并进入左舷舰桥。' : '镜腿上下滑选择初始行星，单击确认进入左舷舰桥。'}}</text>
+        <text class="screen-copy opening-copy-bar">{{isGazeControl ? '瞄准初始行星停留一圈确认并进入全息控制台。' : '镜腿上下滑选择初始行星，单击确认进入全息控制台。'}}</text>
         <view class="opening-list">
           <button ink:for="{{openingPlanets}}" class="{{item.baseClass}} {{item.focusId == focusTargetId ? 'focused' : ''}}" data-planet-id="{{item.id}}" bindtap="startColony">
             <text class="planet-index">{{item.focusId == focusTargetId ? '▶' : item.ordinal}}</text>
@@ -2063,115 +2308,130 @@ export default {
         </view>
       </view>
 
-      <!-- Three-Pane Horizontal Slide Bridge (Smooth translateX transition; no head-turn locking) -->
-      <view ink:if="{{isBridge}}" class="bridge-viewport" style="height: {{viewportHeight}}px;">
-        <view class="bridge-track" style="width: {{bridgeTrackWidth}}px; transform: translateX({{bridgeTrackX}}px);">
-          <!-- Pane 0: Bridge Left (Colony Overview & Mail) -->
-          <view class="bridge-pane" style="width: {{viewportWidth}}px;">
-            <view class="screen screen-fill">
-              <view class="screen-head">
-                <text class="screen-title">左舷 · 殖民总览</text>
-                <text class="screen-kicker">{{totalOwned}}/10 行星</text>
-              </view>
-              <view class="harvest-status">
-                <view class="claim-copy">
-                  <text class="claim-title">行星产出自动入库</text>
-                  <text class="claim-meta">{{totalOwned}} 颗己方星 · {{autoHarvestStatus}}</text>
-                  <text class="claim-meta">{{colonyUpkeepLine}}</text>
-                </view>
-                <text class="claim-auto-status">自动</text>
-              </view>
-              <button class="mail-entry {{focusTargetId == 'bridge-left-mail' ? 'focused' : ''}}" bindtap="goMail">
-                <image class="iso-icon iso-icon-md" src="/assets/icons/iso-mail.png" mode="aspectFit"></image>
-                <text class="mail-entry-label">{{focusTargetId == 'bridge-left-mail' ? '▶ ' : ''}}殖民邮件 · {{mailPending}} 封待处理</text>
-                <text class="planet-enter">{{focusTargetId == 'bridge-left-mail' ? '●' : '›'}}</text>
-              </button>
-              <view class="bridge-next-row">
-                <text class="screen-meta bridge-next-meta">下一目标 · {{nextObjective}}</text>
-              </view>
-              <text ink:if="{{maintenanceWarning}}" class="objective-line">[!] 维持资源不足，建造与维修已锁定。</text>
-            </view>
-          </view>
+      <!-- Pseudo-3D Spatial Bridge Console: 3 Side-by-Side Floating Panels (Turn Head to Browse, Gaze to Expand & Lock) -->
+      <view ink:if="{{isBridgeHub}}" class="bridge-console-screen" style="height: {{viewportHeight}}px;">
+        <canvas
+          id="bridgeConsoleCanvas"
+          class="bridge-console-canvas"
+          width="{{viewportWidth}}"
+          height="{{viewportHeight}}"
+          style="width: {{viewportWidth}}px; height: {{viewportHeight}}px;"
+        ></canvas>
+      </view>
 
-          <!-- Pane 1: Bridge Center (Starfield Command Hub) -->
-          <view class="bridge-pane" style="width: {{viewportWidth}}px;">
-            <view class="screen screen-fill">
-              <view class="screen-head">
-                <text class="screen-title">中枢 · 星域指挥</text>
-                <text class="screen-kicker">{{totalOwned}}/10 行星</text>
-              </view>
-              <view class="bridge-metrics-row">
-                <view class="bridge-metric">
-                  <text class="bridge-metric-key">已占领</text>
-                  <text class="bridge-metric-val">{{totalOwned}}/10</text>
-                </view>
-                <view class="bridge-metric">
-                  <text class="bridge-metric-key">可用舰船</text>
-                  <text class="bridge-metric-val">{{availableShips}}</text>
-                </view>
-                <view class="bridge-metric">
-                  <text class="bridge-metric-key">待办邮件</text>
-                  <text class="bridge-metric-val">{{mailPending}}/3</text>
-                </view>
-              </view>
-              <view ink:if="{{hasActiveExpedition}}" class="bridge-objective-panel">
-                <text class="bridge-objective-kicker">远征航行中 · 剩余 {{travelData.secondsLeft}} 秒</text>
-                <text class="bridge-objective-title">目标：{{travelData.targetName}} ({{travelData.progress}}%)</text>
-                <view class="travel-track">
-                  <view class="travel-progress" style="width: {{travelData.progress}}%;"></view>
-                </view>
-              </view>
-              <view ink:if="{{hasActiveExpedition == false}}" class="bridge-objective-panel">
-                <text class="bridge-objective-kicker">下一战略目标</text>
-                <text class="bridge-objective-title">{{nextObjectiveTitle}}</text>
-                <text class="bridge-objective-meta">{{nextObjectiveMeta}}</text>
-              </view>
-              <button class="action-button primary bridge-hero-btn {{focusTargetId == 'bridge-center-starfield' ? 'focused' : ''}}" bindtap="goStarfield">
-                <image class="iso-icon iso-icon-md" src="/assets/icons/iso-star.png" mode="aspectFit"></image>
-                <text>{{focusTargetId == 'bridge-center-starfield' ? '▶ ' : ''}}[ 展开全息星域 ]</text>
-              </button>
-              <view class="bridge-center-subrow {{hasActiveExpedition ? 'dual' : 'single-right'}}">
-                <button ink:if="{{hasActiveExpedition}}" class="action-button quiet bridge-sub-btn {{focusTargetId == 'bridge-center-travel' ? 'focused' : ''}}" bindtap="goTravel">
-                  <text>{{focusTargetId == 'bridge-center-travel' ? '▶ ' : ''}}航行详情</text>
-                </button>
-                <button class="action-button quiet bridge-sub-btn {{hasActiveExpedition ? '' : 'bridge-voice-btn'}} {{focusTargetId == 'bridge-voice-listen' ? 'focused' : ''}}" bindtap="triggerVoiceListen">
-                  <text>{{focusTargetId == 'bridge-voice-listen' ? '▶ ' : ''}}{{voiceListening ? '聆听中...' : '语音指令'}}</text>
-                </button>
-              </view>
-            </view>
+      <!-- Expanded Fixed Panel 01: Bridge Left (Colony Overview & Mail) -->
+      <view ink:if="{{screen == 'bridge-left'}}" class="screen screen-fill bridge-fixed-screen {{transitionClass}}" style="height: {{viewportHeight}}px;">
+        <view class="screen-head">
+          <text class="screen-title">左舷 · 殖民总览</text>
+          <text class="screen-kicker">{{totalOwned}}/10 行星 · 已固定</text>
+        </view>
+        <view class="harvest-status">
+          <view class="claim-copy">
+            <text class="claim-title">行星产出自动入库</text>
+            <text class="claim-meta">{{totalOwned}} 颗己方星 · {{autoHarvestStatus}}</text>
+            <text class="claim-meta">{{colonyUpkeepLine}}</text>
           </view>
+          <text class="claim-auto-status">自动</text>
+        </view>
+        <button class="mail-entry {{focusTargetId == 'bridge-left-mail' ? 'focused' : ''}}" bindtap="goMail">
+          <image class="iso-icon iso-icon-md" src="/assets/icons/iso-mail.png" mode="aspectFit"></image>
+          <text class="mail-entry-label">{{focusTargetId == 'bridge-left-mail' ? '▶ ' : ''}}殖民邮件 · {{mailPending}} 封待处理</text>
+          <text class="planet-enter">{{focusTargetId == 'bridge-left-mail' ? '●' : '›'}}</text>
+        </button>
+        <view class="bridge-next-row">
+          <text class="screen-meta bridge-next-meta">下一目标 · {{nextObjective}}</text>
+        </view>
+        <text ink:if="{{maintenanceWarning}}" class="objective-line">[!] 维持资源不足，建造与维修已锁定。</text>
+        <view class="screen-bottom-actions single">
+          <button class="action-button bottom-btn quiet {{focusTargetId == 'bridge-back-console' ? 'focused' : ''}}" data-from-zone="bridge-left" bindtap="goBridgeConsole">
+            <text>{{focusTargetId == 'bridge-back-console' ? '▶ ' : ''}}◄ 返回控制台</text>
+          </button>
+        </view>
+      </view>
 
-          <!-- Pane 2: Bridge Right (Fleet & Trade) -->
-          <view class="bridge-pane" style="width: {{viewportWidth}}px;">
-            <view class="screen screen-fill">
-              <view class="screen-head">
-                <text class="screen-title">右舷 · 舰队贸易</text>
-                <text class="screen-kicker">科研 {{researchValue}} · 成本 {{researchCostLabel}}</text>
-              </view>
-              <view class="fleet-hero">
-                <image class="iso-icon iso-icon-lg" src="/assets/icons/iso-ships.png" mode="aspectFit"></image>
-                <text class="fleet-hero-number">{{availableShips}}</text>
-                <text class="fleet-hero-copy">总量 {{totalShips}} · {{fleetDamageLabel}}</text>
-              </view>
-              <view class="fleet-action-row-3">
-                <button class="action-button primary fleet-btn {{focusTargetId == 'bridge-right-build' ? 'focused' : ''}}" bindtap="buildFleet">
-                  <text>{{focusTargetId == 'bridge-right-build' ? '▶ ' : ''}}建造 20</text>
-                </button>
-                <button class="action-button fleet-btn {{focusTargetId == 'bridge-right-repair' ? 'focused' : ''}}" bindtap="repairFleet">
-                  <text>{{focusTargetId == 'bridge-right-repair' ? '▶ ' : ''}}维修 10</text>
-                </button>
-                <button class="action-button quiet fleet-btn {{focusTargetId == 'bridge-right-trade' ? 'focused' : ''}}" bindtap="goTrade">
-                  <text>{{focusTargetId == 'bridge-right-trade' ? '▶ ' : ''}}阵营贸易</text>
-                </button>
-              </view>
-              <view class="fleet-meta-block">
-                <text class="fleet-cost-inline">建造：{{buildCostLine}}</text>
-                <text class="fleet-cost-inline">维修：{{repairCostLine}}</text>
-                <text class="fleet-cost-inline">阵营关系：{{relationLine}}</text>
-                <text ink:if="{{maintenanceWarning}}" class="objective-line">[!] 维持资源不足，建造与维修已锁定。</text>
-              </view>
-            </view>
+      <!-- Expanded Fixed Panel 02: Bridge Center (Starfield Command Hub) -->
+      <view ink:if="{{screen == 'bridge-center'}}" class="screen screen-fill bridge-fixed-screen {{transitionClass}}" style="height: {{viewportHeight}}px;">
+        <view class="screen-head">
+          <text class="screen-title">中枢 · 星域指挥</text>
+          <text class="screen-kicker">{{totalOwned}}/10 行星 · 已固定</text>
+        </view>
+        <view class="bridge-metrics-row">
+          <view class="bridge-metric">
+            <text class="bridge-metric-key">已占领</text>
+            <text class="bridge-metric-val">{{totalOwned}}/10</text>
           </view>
+          <view class="bridge-metric">
+            <text class="bridge-metric-key">可用舰船</text>
+            <text class="bridge-metric-val">{{availableShips}}</text>
+          </view>
+          <view class="bridge-metric">
+            <text class="bridge-metric-key">待办邮件</text>
+            <text class="bridge-metric-val">{{mailPending}}/3</text>
+          </view>
+        </view>
+        <view ink:if="{{hasActiveExpedition}}" class="bridge-objective-panel">
+          <text class="bridge-objective-kicker">远征航行中 · 剩余 {{travelData.secondsLeft}} 秒</text>
+          <text class="bridge-objective-title">目标：{{travelData.targetName}} ({{travelData.progress}}%)</text>
+          <view class="travel-track">
+            <view class="travel-progress" style="width: {{travelData.progress}}%;"></view>
+          </view>
+        </view>
+        <view ink:if="{{hasActiveExpedition == false}}" class="bridge-objective-panel">
+          <text class="bridge-objective-kicker">下一战略目标</text>
+          <text class="bridge-objective-title">{{nextObjectiveTitle}}</text>
+          <text class="bridge-objective-meta">{{nextObjectiveMeta}}</text>
+        </view>
+        <button class="action-button primary bridge-hero-btn {{focusTargetId == 'bridge-center-starfield' ? 'focused' : ''}}" bindtap="goStarfield">
+          <image class="iso-icon iso-icon-md" src="/assets/icons/iso-star.png" mode="aspectFit"></image>
+          <text>{{focusTargetId == 'bridge-center-starfield' ? '▶ ' : ''}}[ 展开全息星域 ]</text>
+        </button>
+        <view class="bridge-center-subrow {{hasActiveExpedition ? 'dual' : 'single-right'}}">
+          <button ink:if="{{hasActiveExpedition}}" class="action-button quiet bridge-sub-btn {{focusTargetId == 'bridge-center-travel' ? 'focused' : ''}}" bindtap="goTravel">
+            <text>{{focusTargetId == 'bridge-center-travel' ? '▶ ' : ''}}航行详情</text>
+          </button>
+          <button class="action-button quiet bridge-sub-btn {{hasActiveExpedition ? '' : 'bridge-voice-btn'}} {{focusTargetId == 'bridge-voice-listen' ? 'focused' : ''}}" bindtap="triggerVoiceListen">
+            <text>{{focusTargetId == 'bridge-voice-listen' ? '▶ ' : ''}}{{voiceListening ? '聆听中...' : '语音指令'}}</text>
+          </button>
+        </view>
+        <view class="screen-bottom-actions single">
+          <button class="action-button bottom-btn quiet {{focusTargetId == 'bridge-back-console' ? 'focused' : ''}}" data-from-zone="bridge-center" bindtap="goBridgeConsole">
+            <text>{{focusTargetId == 'bridge-back-console' ? '▶ ' : ''}}◄ 返回控制台</text>
+          </button>
+        </view>
+      </view>
+
+      <!-- Expanded Fixed Panel 03: Bridge Right (Fleet & Trade) -->
+      <view ink:if="{{screen == 'bridge-right'}}" class="screen screen-fill bridge-fixed-screen {{transitionClass}}" style="height: {{viewportHeight}}px;">
+        <view class="screen-head">
+          <text class="screen-title">右舷 · 舰队贸易</text>
+          <text class="screen-kicker">科研 {{researchValue}} · {{researchCostLabel}} · 已固定</text>
+        </view>
+        <view class="fleet-hero">
+          <image class="iso-icon iso-icon-lg" src="/assets/icons/iso-ships.png" mode="aspectFit"></image>
+          <text class="fleet-hero-number">{{availableShips}}</text>
+          <text class="fleet-hero-copy">总量 {{totalShips}} · {{fleetDamageLabel}}</text>
+        </view>
+        <view class="fleet-action-row-3">
+          <button class="action-button primary fleet-btn {{focusTargetId == 'bridge-right-build' ? 'focused' : ''}}" bindtap="buildFleet">
+            <text>{{focusTargetId == 'bridge-right-build' ? '▶ ' : ''}}建造 20</text>
+          </button>
+          <button class="action-button fleet-btn {{focusTargetId == 'bridge-right-repair' ? 'focused' : ''}}" bindtap="repairFleet">
+            <text>{{focusTargetId == 'bridge-right-repair' ? '▶ ' : ''}}维修 10</text>
+          </button>
+          <button class="action-button quiet fleet-btn {{focusTargetId == 'bridge-right-trade' ? 'focused' : ''}}" bindtap="goTrade">
+            <text>{{focusTargetId == 'bridge-right-trade' ? '▶ ' : ''}}阵营贸易</text>
+          </button>
+        </view>
+        <view class="fleet-meta-block">
+          <text class="fleet-cost-inline">建造：{{buildCostLine}}</text>
+          <text class="fleet-cost-inline">维修：{{repairCostLine}}</text>
+          <text class="fleet-cost-inline">阵营关系：{{relationLine}}</text>
+          <text ink:if="{{maintenanceWarning}}" class="objective-line">[!] 维持资源不足，建造与维修已锁定。</text>
+        </view>
+        <view class="screen-bottom-actions single">
+          <button class="action-button bottom-btn quiet {{focusTargetId == 'bridge-back-console' ? 'focused' : ''}}" data-from-zone="bridge-right" bindtap="goBridgeConsole">
+            <text>{{focusTargetId == 'bridge-back-console' ? '▶ ' : ''}}◄ 返回控制台</text>
+          </button>
         </view>
       </view>
 
@@ -2191,12 +2451,20 @@ export default {
 
         <view class="starfield-stage" style="height: {{starfieldStageHeight}}px;">
           <image
-            class="starfield-bg-img"
-            src="/assets/hud/starfield-disc.png"
+            ink:if="{{starfieldSector == 0}}"
+            class="starfield-bg-img slide-in-left"
+            src="/assets/hud/starfield-disc-inner.png"
             mode="scaleToFill"
             style="width: {{starfieldStageWidth}}px; height: {{starfieldStageHeight}}px;"
           ></image>
-          <text class="starfield-sector-code">{{starfieldSector == 1 ? 'SEC-02 · DEEP RIM // ORBITAL PROJECTION' : 'SEC-01 · ELEV 30° // ORBITAL PROJECTION'}}</text>
+          <image
+            ink:if="{{starfieldSector == 1}}"
+            class="starfield-bg-img slide-in-right"
+            src="/assets/hud/starfield-disc-outer.png"
+            mode="scaleToFill"
+            style="width: {{starfieldStageWidth}}px; height: {{starfieldStageHeight}}px;"
+          ></image>
+          <text class="starfield-sector-code">{{starfieldSector == 1 ? 'SEC-02 · DEEP RIM // HEX GRAVITY WELL' : 'SEC-01 · COLONY BELT // ORBITAL DISC'}}</text>
           <view class="starfield-track" style="width: {{starfieldTrackWidth}}px; height: {{starfieldStageHeight}}px; transform: translateX({{starfieldTrackX}}px);">
             <view class="starfield-sector-pane" style="width: {{starfieldStageWidth}}px; height: {{starfieldStageHeight}}px;">
               <view

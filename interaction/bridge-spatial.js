@@ -1,6 +1,7 @@
-// Bridge 3-Pane Horizontal Track Navigation Model
-// Replaces head-turn yaw locking with comfortable forward-facing pane switching
-// driven by smooth horizontal translateX slide transitions.
+// Bridge 3-Zone Spatial Console & Expanded Panel Model
+// Defines the 3 main bridge workspaces (left/center/right) plus the pseudo-3D orbital holodeck console ('bridge-hub').
+
+export const BRIDGE_HUB_SCREEN = 'bridge-hub';
 
 export const BRIDGE_ZONES = Object.freeze([
   'bridge-left',
@@ -10,32 +11,50 @@ export const BRIDGE_ZONES = Object.freeze([
 
 export const BRIDGE_CONFIG = Object.freeze({
   transitionMs: 260,
+  expandMs: 260,
+  collapseMs: 240,
+  dwellMs: 800,
 });
 
 const ZONE_META = Object.freeze({
   'bridge-left': Object.freeze({
     id: 'bridge-left',
     index: 0,
+    ordinal: '01',
     shortLabel: '左舷总览',
     title: '左舷 · 殖民总览',
+    consoleTitle: '左舷总览',
+    consoleSub: '产出 · 殖民邮件',
     leftHint: '',
     rightHint: '中枢星盘 ►',
+    consoleYawDeg: -19,
+    consolePitchDeg: -6,
   }),
   'bridge-center': Object.freeze({
     id: 'bridge-center',
     index: 1,
+    ordinal: '02',
     shortLabel: '中枢星盘',
     title: '中枢 · 星域指挥',
+    consoleTitle: '中枢星盘',
+    consoleSub: '星域 · 战略指挥',
     leftHint: '◄ 左舷总览',
     rightHint: '右舷舰队 ►',
+    consoleYawDeg: 0,
+    consolePitchDeg: 1.6,
   }),
   'bridge-right': Object.freeze({
     id: 'bridge-right',
     index: 2,
+    ordinal: '03',
     shortLabel: '右舷舰队',
     title: '右舷 · 舰队贸易',
+    consoleTitle: '右舷舰队',
+    consoleSub: '建造 · 维修 · 贸易',
     leftHint: '◄ 中枢星盘',
     rightHint: '',
+    consoleYawDeg: 19,
+    consolePitchDeg: -6,
   }),
 });
 
@@ -47,16 +66,24 @@ export function radToDeg(radians) {
   return (Number(radians) || 0) * 180 / Math.PI;
 }
 
+export function isBridgeHub(screen) {
+  return screen === BRIDGE_HUB_SCREEN;
+}
+
 export function isBridgeZone(screen) {
   return BRIDGE_ZONES.includes(screen);
 }
 
-export function normalizeBridgeZone(zone, fallback = 'bridge-left') {
+export function isBridgeArea(screen) {
+  return isBridgeHub(screen) || isBridgeZone(screen);
+}
+
+export function normalizeBridgeZone(zone, fallback = 'bridge-center') {
   if (isBridgeZone(zone)) return zone;
-  if (zone === 'overview') return 'bridge-left';
-  if (zone === 'fleet') return 'bridge-right';
+  if (zone === 'overview' || zone === 'left') return 'bridge-left';
+  if (zone === 'fleet' || zone === 'right') return 'bridge-right';
   if (zone === 'center' || zone === 'star-hub') return 'bridge-center';
-  return isBridgeZone(fallback) ? fallback : 'bridge-left';
+  return isBridgeZone(fallback) ? fallback : 'bridge-center';
 }
 
 export function getBridgeZoneMeta(zone) {

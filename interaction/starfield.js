@@ -49,13 +49,12 @@ export const STARFIELD_SECTORS = Object.freeze([
 ]);
 
 // 2.5D perspective slots inside each sector stage [0..1]:
-// Far (upper/back orbital rim) -> smaller width/height & softer luminance
-// Mid (center orbital plane)   -> standard size
-// Near (lower/front rim)       -> larger width/height & brighter foreground presence
-// Leaves clean bottom orbital margin so vertical drop-lines and footprint ellipses are clearly visible.
-const SECTOR_SLOTS = Object.freeze([
+// Distinct spatial formations so switching sectors feels like jumping into a brand-new star region:
+// - Sector 0 (Inner Colony Belt): balanced winged X-formation around central orbital hub
+// - Sector 1 (Deep Rim Frontline): asymmetric wedge assault formation leading toward Heavy Wall Fortress
+const INNER_SLOTS = Object.freeze([
   Object.freeze({
-    cx: 0.22,
+    cx: 0.21,
     cy: 0.19,
     depthLayer: 'far',
     depthIndex: 0,
@@ -88,7 +87,7 @@ const SECTOR_SLOTS = Object.freeze([
     footprintRx: 17,
   }),
   Object.freeze({
-    cx: 0.78,
+    cx: 0.79,
     cy: 0.19,
     depthLayer: 'far',
     depthIndex: 0,
@@ -110,6 +109,71 @@ const SECTOR_SLOTS = Object.freeze([
     footprintRx: 20,
   }),
 ]);
+
+const OUTER_SLOTS = Object.freeze([
+  // star-mesh: left-flank forward relay (mid depth)
+  Object.freeze({
+    cx: 0.17,
+    cy: 0.44,
+    depthLayer: 'mid',
+    depthIndex: 1,
+    depthLabel: '中轨',
+    widthFactor: 1.00,
+    heightFactor: 1.00,
+    elevationPx: 26,
+    footprintRx: 17,
+  }),
+  // red-bastion: upper-center deep outpost (far depth)
+  Object.freeze({
+    cx: 0.44,
+    cy: 0.18,
+    depthLayer: 'far',
+    depthIndex: 0,
+    depthLabel: '远轨',
+    widthFactor: 0.90,
+    heightFactor: 0.90,
+    elevationPx: 24,
+    footprintRx: 14,
+  }),
+  // white-night-array: far-right sentry array (far depth)
+  Object.freeze({
+    cx: 0.80,
+    cy: 0.19,
+    depthLayer: 'far',
+    depthIndex: 0,
+    depthLabel: '远轨',
+    widthFactor: 0.90,
+    heightFactor: 0.90,
+    elevationPx: 24,
+    footprintRx: 14,
+  }),
+  // zero-boundary-core: lower-center abyss core (near depth)
+  Object.freeze({
+    cx: 0.42,
+    cy: 0.70,
+    depthLayer: 'near',
+    depthIndex: 2,
+    depthLabel: '近轨',
+    widthFactor: 1.05,
+    heightFactor: 1.05,
+    elevationPx: 21,
+    footprintRx: 20,
+  }),
+  // heavy-wall-fortress: lower-right citadel focal target (near depth)
+  Object.freeze({
+    cx: 0.79,
+    cy: 0.66,
+    depthLayer: 'near',
+    depthIndex: 2,
+    depthLabel: '近轨',
+    widthFactor: 1.05,
+    heightFactor: 1.05,
+    elevationPx: 24,
+    footprintRx: 22,
+  }),
+]);
+
+const SECTOR_SLOT_SETS = Object.freeze([INNER_SLOTS, OUTER_SLOTS]);
 
 const PLANET_BY_ID = PLANETS.reduce((map, planet) => {
   map[planet.id] = planet;
@@ -235,9 +299,10 @@ function buildSectorNodes(gameState, sectorIndex, options = {}) {
     ? options.recommendedPlanet
     : nextRecommendedPlanet(gameState, PLANETS);
 
+  const slots = SECTOR_SLOT_SETS[normalizeSectorIndex(sectorIndex)] || INNER_SLOTS;
   const list = sectorPlanets(sectorIndex, options.planets || PLANETS);
   return list.map((planet, idx) => {
-    const slot = SECTOR_SLOTS[idx] || {
+    const slot = slots[idx] || {
       cx: 0.5,
       cy: 0.5,
       depthLayer: 'mid',

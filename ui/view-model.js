@@ -14,6 +14,7 @@ import {
   BRIDGE_ZONES,
   bridgeTrackOffsetPx,
   getBridgeZoneMeta,
+  isBridgeHub,
   isBridgeZone,
 } from '../interaction/bridge-spatial.js';
 import {
@@ -69,6 +70,7 @@ export function ownerLabel(owner) {
 }
 
 export function screenLayer(screen) {
+  if (isBridgeHub(screen)) return 'console';
   if (isBridgeZone(screen)) return 'bridge';
   if (screen === 'starfield') return 'starfield';
   return 'panel';
@@ -396,7 +398,9 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
 
   // Control Bar Text (strict mode separation)
   let controlPrefix = '镜腿';
-  let controlHelp = '上下滑选焦 · 单击确认 · 双击返回';
+  let controlHelp = isBridgeHub(screen)
+    ? '上下滑选面板 · 单击展开 · 双击菜单'
+    : '上下滑选焦 · 单击确认 · 双击返回';
   let focusTargetLabel = focus?.target ? focus.target.label : '等待操作';
   let focusPosition = focus?.target ? `${focus.index + 1}/${focus.targets.length}` : `0/${focus?.targets?.length || 0}`;
 
@@ -406,9 +410,16 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
       controlHelp = '正在启动姿态传感器...';
       focusTargetLabel = '等待传感器读数';
       focusPosition = '视线';
+    } else if (isBridgeHub(screen)) {
+      controlPrefix = '空间';
+      controlHelp = '环视星轨舰桥 · 瞄准星盘/翼台/顶舱展开';
+      focusTargetLabel = ui.gazeFocusLabel || '转头瞄准星盘、翼台或顶舱入口';
+      focusPosition = focusedTargetId ? '锁定' : '环视';
     } else {
       controlPrefix = '视线';
-      controlHelp = '转头瞄准目标 · 停留一圈确认';
+      controlHelp = isBridgeZone(screen)
+        ? '面板已固定 · 注视按钮操作或返回控制台'
+        : '转头瞄准目标 · 停留一圈确认';
       focusTargetLabel = ui.gazeFocusLabel || '移动视线瞄准按钮或页签';
       focusPosition = focusedTargetId ? '锁定' : '待瞄';
     }
@@ -428,6 +439,7 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
 
   return {
     layer,
+    isBridgeHub: frame.chrome.isBridgeHub,
     isBridge: frame.chrome.isBridge,
     isStarfield: screen === 'starfield',
     controlMode,
@@ -439,7 +451,7 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
     spatialEnabled: controlMode === 'gaze',
     spatialActive: gazeActive,
     gazeMode: gazeActive,
-    showGazeCanvas: isGazeControl && screen !== 'boot' && screen !== 'battle',
+    showGazeCanvas: isGazeControl && !frame.chrome.isBridgeHub && screen !== 'boot' && screen !== 'battle',
     canvasWidth: frame.width,
     canvasHeight: frame.height,
     viewportWidth: frame.viewportRect.width,

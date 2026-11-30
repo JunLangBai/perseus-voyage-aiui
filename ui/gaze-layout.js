@@ -4,7 +4,7 @@
 
 import * as Game from '../game/engine.js';
 import { PLANETS } from '../game/content.js';
-import { BRIDGE_ZONES, getBridgeZoneMeta, isBridgeZone } from '../interaction/bridge-spatial.js';
+import { isBridgeHub, isBridgeZone } from '../interaction/bridge-spatial.js';
 import { buildStarfieldModel, normalizeSectorIndex } from '../interaction/starfield.js';
 
 export const DEFAULT_VIEWPORT = Object.freeze({ width: 480, height: 352 });
@@ -34,11 +34,13 @@ export function normalizeViewport(rawWidth, rawHeight) {
 }
 
 export function screenChromeFlags(screen) {
+  const isHub = isBridgeHub(screen);
   const isBridge = isBridgeZone(screen);
   return {
+    isBridgeHub: isHub,
     isBridge,
-    showTicker: !['boot', 'menu', 'opening', 'battle', 'result', 'starfield'].includes(screen),
-    showBridgeTabs: isBridge,
+    showTicker: !['boot', 'menu', 'opening', 'battle', 'result', 'starfield', 'bridge-hub'].includes(screen),
+    showBridgeTabs: false,
     showResources: isBridge,
     showControlBar: screen !== 'boot' && screen !== 'battle',
   };
@@ -178,40 +180,25 @@ export function buildGazeTargets(screen, game, ui = {}, viewportInput = DEFAULT_
     return targets;
   }
 
-  if (isBridgeZone(screen)) {
-    // Top 4-tab bridge navigation bar (enlarged 36px buttons inside 42px strip for comfortable gaze dwell)
-    if (frame.bridgeTabsRect) {
-      const tabBoxes = splitRow(
-        frame.bridgeTabsRect.x,
-        frame.bridgeTabsRect.y + 3,
-        frame.bridgeTabsRect.width,
-        frame.bridgeTabsRect.height - 6,
-        [11, 11, 11, 9],
-        6,
-      );
-      BRIDGE_ZONES.forEach((zoneId, idx) => {
-        const meta = getBridgeZoneMeta(zoneId);
-        add(
-          `bridge-tab-${zoneId}`,
-          tabBoxes[idx],
-          `切至 ${meta.shortLabel}`,
-          { disabled: screen === zoneId },
-        );
-      });
-      add('bridge-tab-menu', tabBoxes[3], '打开主菜单');
-    }
+  if (isBridgeHub(screen)) {
+    // Pseudo-3D bridge console uses 3D quad hit testing in BridgeConsoleController.
+    return [];
+  }
 
+  if (isBridgeZone(screen)) {
     const contentTop = vp.y + M.screenPadTop + M.headHeight + 6;
+    const backY = vp.y + vp.height - M.screenPadBottom - M.bottomActionHeight;
     if (screen === 'bridge-left') {
-      // harvest-status block: 60px + 8px gap -> mail-entry: 48px (voice button removed as redundant)
+      // harvest-status block: 60px + 8px gap -> mail-entry: 48px
       const mailY = contentTop + 60 + 8;
       add('bridge-left-mail', { x: vp.x, y: mailY, width: vp.width, height: 48 }, '打开殖民邮件');
+      add('bridge-back-console', { x: vp.x, y: backY, width: vp.width, height: M.bottomActionHeight }, '返回控制台');
       return targets;
     }
 
     if (screen === 'bridge-center') {
-      // metrics row: 44px + 6px -> objective panel: 54px + 8px -> starfield hero btn: 42px + 6px -> subrow: 32px
-      const starfieldY = contentTop + 44 + 6 + 54 + 8;
+      // metrics row: 40px + 6px -> objective panel: 50px + 6px -> starfield hero btn: 42px + 6px -> subrow: 32px
+      const starfieldY = contentTop + 40 + 6 + 50 + 6;
       add(
         'bridge-center-starfield',
         { x: vp.x, y: starfieldY, width: vp.width, height: 42 },
@@ -230,6 +217,7 @@ export function buildGazeTargets(screen, game, ui = {}, viewportInput = DEFAULT_
           ui.voiceListening ? '停止语音聆听' : '语音指令',
         );
       }
+      add('bridge-back-console', { x: vp.x, y: backY, width: vp.width, height: M.bottomActionHeight }, '返回控制台');
       return targets;
     }
 
@@ -240,6 +228,7 @@ export function buildGazeTargets(screen, game, ui = {}, viewportInput = DEFAULT_
     add('bridge-right-build', triple[0], '建造 20 艘舰船', { repeatable: true });
     add('bridge-right-repair', triple[1], '维修 10 艘舰船', { repeatable: true });
     add('bridge-right-trade', triple[2], '阵营贸易');
+    add('bridge-back-console', { x: vp.x, y: backY, width: vp.width, height: M.bottomActionHeight }, '返回控制台');
     return targets;
   }
 

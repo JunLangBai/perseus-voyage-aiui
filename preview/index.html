@@ -4,14 +4,14 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>英仙座远航 · Rokid AIUI 视线/镜腿双模硬件预览</title>
-    <link rel="stylesheet" href="../styles/app.css?v=20261129-v8" />
-    <link rel="stylesheet" href="./preview.css?v=20261129-v8" />
+    <link rel="stylesheet" href="../styles/app.css?v=20261130-holodeck" />
+    <link rel="stylesheet" href="./preview.css?v=20261130-holodeck" />
   </head>
   <body class="preview-body">
     <main class="preview-wrap">
       <div class="preview-label">
-        <span>ROKID AIUI / 480 × 352 2.5D HUD</span>
-        <span id="sensor-badge">视线控制模式（准星停留确认）</span>
+        <span>ROKID AIUI / 480 × 352 立体星轨全息舰桥</span>
+        <span id="sensor-badge">视线控制模式（环视星盘/翼台/顶舱 · 停留展开）</span>
       </div>
       <section id="app" class="app-shell" aria-label="英仙座远航眼镜视口预览">
         <div id="cockpit-bg-layer" class="cockpit-bg-layer">
@@ -34,12 +34,12 @@
         <div class="sim-sliders">
           <label class="sim-slider-label">
             <span>水平 YAW</span>
-            <input type="range" id="sim-yaw" min="-20" max="20" step="1" value="0" />
+            <input type="range" id="sim-yaw" min="-24" max="24" step="1" value="0" />
             <span id="sim-yaw-val">+0°</span>
           </label>
           <label class="sim-slider-label">
             <span>俯仰 PITCH</span>
-            <input type="range" id="sim-pitch" min="-15" max="15" step="1" value="0" />
+            <input type="range" id="sim-pitch" min="-16" max="16" step="1" value="0" />
             <span id="sim-pitch-val">+0°</span>
           </label>
         </div>
@@ -50,15 +50,15 @@
           <button type="button" class="sim-btn" data-sim="double-tap">镜腿双击返回</button>
         </div>
         <div class="sim-voice-row">
-          <input type="text" id="sim-voice-input" class="sim-voice-input" placeholder="模拟语音口令（如：星图 / 定位月镜 / 建造 / 朗读 / 选一）" />
+          <input type="text" id="sim-voice-input" class="sim-voice-input" placeholder="模拟语音口令（如：控制台 / 星图 / 定位月镜 / 建造 / 朗读）" />
           <button type="button" class="sim-btn sim-voice-send" data-sim="voice-send">执行口令</button>
           <button type="button" class="sim-btn sim-voice-tts" data-sim="cycle-tts" id="sim-tts-btn">TTS: 仅关键</button>
         </div>
         <p class="preview-help">
-          双模严格分离：视线模式下在画布上移动指针（或调 YAW/PITCH）控制准星，停留一圈确认全部按钮与页签，无需摇头维持；切至镜腿模式后关闭准星，纯镜腿上下滑与单击即可平滑切换三区舰桥与双页星域。
+          立体星轨全息舰桥：移动指针（或拖 YAW/PITCH 滑块）可环视中央八角星盘、下舷双轴前倾翼台（左舷总览/右舷舰队）与上舷顶舱翼片（系统菜单/语音指令），战术准星停留 0.8 秒后在面前展开并固定；注视底部“返回控制台”按钮即收起回到星轨舰桥。切至镜腿模式则关闭传感器，由镜腿上下滑环视并单击展开。
         </p>
       </section>
     </main>
-    <script type="module" src="./app.js?v=20261129-v8"></script>
+    <script type="module" src="./app.js?v=20261130-holodeck"></script>
   </body>
 </html>

@@ -59,13 +59,23 @@ class FakeOrientationSensor {
 
 function createFakeCanvasContext() {
   return {
+    lineWidth: 1,
+    strokeStyle: '',
+    fillStyle: '',
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
     clearRect() {},
+    fillRect() {},
     beginPath() {},
+    closePath() {},
     arc() {},
     moveTo() {},
     lineTo() {},
+    setLineDash() {},
     stroke() {},
     fill() {},
+    fillText() {},
     flush() {},
   };
 }
@@ -78,17 +88,9 @@ function createPage(screen, controlMode = 'temple') {
       Object.assign(this.data, patch);
       if (callback) callback();
     },
-    renderAll(now = Date.now()) {
+    renderAll(now = Date.now(), extraPatch = null) {
       this.renderCount = (this.renderCount || 0) + 1;
-      if (!this._game) return;
-      const focus = this.resolveFocus(this.data.screen);
-      const patch = buildPageViewModel(
-        this._game,
-        { ...this.data, selectedResult: this._selectedResult },
-        focus,
-        now,
-      );
-      this.setData(patch);
+      return pageDefinition.renderAll.call(this, now, extraPatch);
     },
   };
   page._viewport = { width: 480, height: 352 };
@@ -198,39 +200,52 @@ test('STRICT MODE SEPARATION: temple mode never starts sensors, switches bridge 
   };
 
   try {
-    const page = createPage('bridge-left', 'temple');
+    const page = createPage('bridge-hub', 'temple');
     page.enableWorldAwareness = () => { awarenessCalls += 1; };
     page._game = Game.startGame(page._game, 'tide-3', Date.now()).state;
     page.persist = () => true;
     page.showToast = () => {};
+    page.renderAll();
 
     assert.equal(page.syncControlModeRuntime(), false);
     assert.equal(sensorConstructed, 0, 'temple mode must NEVER start orientation or gyro sensors');
     assert.equal(awarenessCalls, 0, 'temple mode must NEVER call enableWorldAwareness');
     assert.equal(page.data.showGazeCanvas, false);
+    assert.equal(page.data.isBridgeHub, true);
 
-    // Bridge-left exposes bridge tabs AND menu tab directly in temple focus list (no head turning!)
+    // Pseudo-3D console exposes all 3 panels + system menu + secondary dock in temple focus list
+    const hubIds = page.getFocusTargets().map((t) => t.id);
+    assert.ok(hubIds.includes('bridge-hub-left'));
+    assert.ok(hubIds.includes('bridge-hub-center'));
+    assert.ok(hubIds.includes('bridge-hub-right'));
+    assert.ok(hubIds.includes('bridge-hub-menu'));
+    assert.ok(hubIds.includes('bridge-hub-secondary'));
+    assert.equal(page._focusTargetId, 'bridge-hub-center');
+
+    // Swipe up to bridge-hub-left and activate -> expands and locks into fixed bridge-left panel
+    page.moveFocus(-1);
+    assert.equal(page._focusTargetId, 'bridge-hub-left');
+    page.activateFocusedTarget();
+    assert.equal(page.data.screen, 'bridge-left');
+    assert.equal(page.data.isBridge, true);
+    assert.equal(page.data.showBridgeTabs, false);
+
+    // Expanded fixed bridge-left exposes mail and dedicated "返回控制台" button
     const leftIds = page.getFocusTargets().map((t) => t.id);
     assert.ok(leftIds.includes('bridge-left-mail'));
-    assert.ok(leftIds.includes('bridge-tab-bridge-center'));
-    assert.ok(leftIds.includes('bridge-tab-bridge-right'));
-    assert.ok(leftIds.includes('bridge-tab-menu'));
-    assert.equal(page.data.bridgeTrackX, 0);
+    assert.ok(leftIds.includes('bridge-back-console'));
 
-    // Swipe down once onto bridge-tab-bridge-center and activate -> slides horizontally to -456px!
-    page.moveFocus(1);
-    assert.equal(page._focusTargetId, 'bridge-tab-bridge-center');
-    page.activateFocusedTarget();
-    assert.equal(page.data.screen, 'bridge-center');
-    assert.equal(page.data.bridgeTrackX, -456);
-
-    // Switch to bridge-right via temple tab -> slides horizontally to -912px!
+    // Activating "返回控制台" returns to the 3-panel pseudo-3D spatial console
     page._lastActionExecutedAt = 0;
-    page.activateTargetById('bridge-tab-bridge-right');
-    assert.equal(page.data.screen, 'bridge-right');
-    assert.equal(page.data.bridgeTrackX, -912);
+    page.activateTargetById('bridge-back-console');
+    assert.equal(page.data.screen, 'bridge-hub');
+    assert.equal(page.data.isBridgeHub, true);
 
-    // Enter starfield from bridge-center -> dual-sector horizontal slide (0 -> -456px)
+    // Expand bridge-center from console -> enter starfield -> dual-sector horizontal slide (0 -> -456px)
+    page._lastActionExecutedAt = 0;
+    page.activateTargetById('bridge-hub-center');
+    assert.equal(page.data.screen, 'bridge-center');
+
     page.goStarfield();
     assert.equal(page.data.screen, 'starfield');
     assert.equal(page.data.starfieldSector, 0);
@@ -241,10 +256,14 @@ test('STRICT MODE SEPARATION: temple mode never starts sensors, switches bridge 
     assert.equal(page.data.starfieldSector, 1);
     assert.equal(page.data.starfieldTrackX, -456);
 
-    // Return to bridge-center via starfield-back
+    // Return to bridge-center via starfield-back, then back to console via bridge-back-console
     page._lastActionExecutedAt = 0;
     page.activateTargetById('starfield-back');
     assert.equal(page.data.screen, 'bridge-center');
+    page._lastActionExecutedAt = 0;
+    page.activateTargetById('bridge-back-console');
+    assert.equal(page.data.screen, 'bridge-hub');
+    page.stopBridgeConsole();
   } finally {
     globalThis.AbsoluteOrientationSensor = previousOrientation;
     globalThis.Gyroscope = previousGyro;
@@ -290,10 +309,16 @@ test('STRICT MODE SEPARATION: active gaze mode blocks temple swipes/taps and com
     assert.equal(page.data.screen, beforeScreen);
     assert.equal(page._singleTapTimer, null);
 
-    // Pure gaze dwell confirmation switches bridge panes (with horizontal slide) and stays there without head tilt!
-    page.handleGazeConfirm('bridge-tab-bridge-center');
+    // Pure gaze dwell on "返回控制台" returns to 3-panel pseudo-3D console (hiding 2D gazeCanvas so only bridgeConsoleCanvas renders)
+    page.handleGazeConfirm('bridge-back-console');
+    assert.equal(page.data.screen, 'bridge-hub');
+    assert.equal(page.data.showGazeCanvas, false);
+    assert.equal(page.data.controlPrefix, '空间');
+
+    // Pure gaze confirm on 3D console panel expands into fixed bridge-center
+    page.handleConsoleConfirm('bridge-hub-center', { id: 'bridge-hub-center', kind: 'panel', zone: 'bridge-center' });
     assert.equal(page.data.screen, 'bridge-center');
-    assert.equal(page.data.bridgeTrackX, -456);
+    assert.equal(page.data.showGazeCanvas, true);
 
     // Pure gaze enters starfield, switches to outer sector, opens planet, and goes back
     page.handleGazeConfirm('bridge-center-starfield');
@@ -308,7 +333,9 @@ test('STRICT MODE SEPARATION: active gaze mode blocks temple swipes/taps and com
     assert.equal(page.data.screen, 'starfield');
     page.handleGazeConfirm('starfield-back');
     assert.equal(page.data.screen, 'bridge-center');
-    page.handleGazeConfirm('bridge-tab-menu');
+    page.handleGazeConfirm('bridge-back-console');
+    assert.equal(page.data.screen, 'bridge-hub');
+    page.handleConsoleConfirm('bridge-hub-menu', { id: 'bridge-hub-menu', kind: 'dock', zone: 'menu' });
     assert.equal(page.data.screen, 'menu');
 
     // Clean stop on hide
@@ -409,9 +436,9 @@ test('returnColony first tap immediately triggers renderAll and expedition suppo
   page.stopCutscene();
 });
 
-test('Page renders lightweight gazeCanvas overlay and battle is non-skippable on back', () => {
+test('Page renders lightweight gazeCanvas & bridgeConsoleCanvas overlays and battle is non-skippable on back', () => {
   assert.match(ink, /<canvas[^>]+id="gazeCanvas"/);
-  assert.match(ink, /class="bridge-track"/);
+  assert.match(ink, /<canvas[^>]+id="bridgeConsoleCanvas"/);
   assert.match(ink, /class="starfield-track"/);
   assert.match(ink, /class="battle-cg"/);
   assert.doesNotMatch(ink, /跳过 CG/);
@@ -643,12 +670,12 @@ test('forced colonization plays colonization CG, transitions to result, and brid
   page.syncCutsceneRuntime = () => {};
   page.renderAll();
 
-  // Bridge-left must NOT have redundant bridge-voice-listen target and top tabs are enlarged (>= 34px tall)
+  // Bridge-left must NOT have redundant bridge-voice-listen target and exposes full-width "返回控制台" gaze button
   const leftFocusIds = page.getFocusTargets().map((t) => t.id);
   assert.equal(leftFocusIds.includes('bridge-voice-listen'), false);
   const leftGaze = page.getCurrentGazeTargets();
-  const tab = leftGaze.find((t) => t.id === 'bridge-tab-bridge-center');
-  assert.ok(tab && tab.height >= 34, 'bridge top tabs must be enlarged for comfortable gaze dwell');
+  const backBtn = leftGaze.find((t) => t.id === 'bridge-back-console');
+  assert.ok(backBtn && backBtn.height >= 40 && backBtn.width >= 440, 'bridge panels must expose full-width 返回控制台 gaze button');
 
   // Bridge-right build button is repeatable for continuous gaze building
   page.data.screen = 'bridge-right';
@@ -679,5 +706,110 @@ test('forced colonization plays colonization CG, transitions to result, and brid
   assert.equal(page.data.screen, 'planet');
   assert.equal(page.data.selectedPlanetId, 'red-sand-9');
   page.clearBattleTimer();
+});
+
+test('Page centers reticle on module entry, restores console spatial pose on return, and batches setData cleanly', () => {
+  const previousOrientation = globalThis.AbsoluteOrientationSensor;
+  const previousWx = globalThis.wx;
+  const sensors = [];
+  globalThis.AbsoluteOrientationSensor = class extends FakeOrientationSensor {
+    constructor(opts) {
+      super(opts);
+      sensors.push(this);
+    }
+  };
+  globalThis.wx = {
+    createCanvasContext: () => createFakeCanvasContext(),
+  };
+
+  const axisQuat = (axis, deg) => {
+    const half = (deg * Math.PI) / 360;
+    const len = Math.hypot(...axis);
+    const s = Math.sin(half) / len;
+    return [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(half)];
+  };
+  const mulQuat = (a, b) => [
+    a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+    a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+    a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+    a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+  ];
+  const poseQuat = (yawDeg, pitchDeg) => mulQuat(axisQuat([0, 1, 0], -yawDeg), axisQuat([1, 0, 0], pitchDeg));
+
+  try {
+    const page = createPage('menu', 'gaze');
+    page._game = Game.startGame(page._game, 'tide-3', Date.now()).state;
+    page.persist = () => true;
+    page.showToast = () => {};
+    page.renderAll();
+
+    let setDataCalls = 0;
+    const origSetData = page.setData.bind(page);
+    page.setData = (patch, cb) => {
+      setDataCalls += 1;
+      return origSetData(patch, cb);
+    };
+
+    assert.equal(page.syncControlModeRuntime(), true);
+    const sensor = sensors[0];
+    sensor.quaternion = poseQuat(0, 0);
+    sensor.emit('reading');
+
+    // Enter bridge-hub for the first time -> single atomic setData & centered hub anchor
+    setDataCalls = 0;
+    page.continueFromMenu();
+    assert.equal(page.data.screen, 'bridge-hub');
+    assert.equal(setDataCalls, 1, 'entering bridge-hub must batch into a single setData call');
+    assert.ok(Math.abs(page._bridgeConsole.camYaw) < 0.01);
+    assert.ok(Math.abs(page._bridgeConsole.camPitch) < 0.01);
+
+    // Idle 1-second clock tick on bridge-hub must NOT spam setData when no resource harvest occurred
+    setDataCalls = 0;
+    page.refreshFromClock();
+    assert.equal(setDataCalls, 0, 'idle countdown tick on bridge-hub must avoid WXML setData');
+
+    // Look top-left at System Menu (-17° yaw, +10° pitch), then enter menu
+    sensor.quaternion = poseQuat(-17, 10);
+    sensor.emit('reading');
+    setDataCalls = 0;
+    page.handleConsoleConfirm('bridge-hub-menu', { id: 'bridge-hub-menu', kind: 'dock', zone: 'menu' });
+    assert.equal(page.data.screen, 'menu');
+    assert.equal(setDataCalls, 1, 'entering menu module must batch into a single setData call');
+    assert.equal(page._gaze.x, 240, 'reticle must center horizontally on module entry');
+    assert.equal(page._gaze.y, 176, 'reticle must center vertically on module entry');
+
+    // While inside Settings, user gaze drifts to original console's bottom-right (+18° yaw, -7° pitch)
+    sensor.quaternion = poseQuat(18, -7);
+    sensor.emit('reading');
+
+    // Return to bridge-hub: restores original hub spatial space -> camera points at bottom-right!
+    page.continueFromMenu();
+    assert.equal(page.data.screen, 'bridge-hub');
+    assert.ok(page._bridgeConsole.camYaw > 0.28, `expected restored console camYaw > 0.28 (right), got ${page._bridgeConsole.camYaw}`);
+    assert.ok(page._bridgeConsole.camPitch < -0.10, `expected restored console camPitch < -0.10 (down), got ${page._bridgeConsole.camPitch}`);
+
+    // Deep module nesting (bridge-hub -> bridge-left -> mail -> bridge-left -> bridge-hub) keeps original hub anchor
+    page.goBridgeZone('bridge-left');
+    assert.equal(page._gaze.x, 240);
+    assert.equal(page._gaze.y, 176);
+    page.goMail();
+    assert.equal(page._gaze.x, 240);
+    assert.equal(page._gaze.y, 176);
+    sensor.quaternion = poseQuat(-15, -6); // head now pointing at original console's bottom-left
+    sensor.emit('reading');
+    page.goBridgeZone('bridge-left');
+    assert.equal(page._gaze.x, 240);
+    assert.equal(page._gaze.y, 176);
+    page.goBridgeConsole('bridge-left');
+    assert.equal(page.data.screen, 'bridge-hub');
+    assert.ok(page._bridgeConsole.camYaw < -0.22, 'returning after deep nesting must still restore original hub anchor');
+    assert.ok(page._bridgeConsole.camPitch < -0.08);
+
+    page.stopClock = () => {};
+    page.onHide();
+  } finally {
+    globalThis.AbsoluteOrientationSensor = previousOrientation;
+    globalThis.wx = previousWx;
+  }
 });
 

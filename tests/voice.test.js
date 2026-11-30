@@ -166,6 +166,8 @@ test('parseVoiceCommand resolves 15+ command classes including aliases, semantic
   assert.equal(parseVoiceCommand('拆解实验舱', { screen: 'mail-detail', activeEvent: capsuleMail }).optionIndex, 1);
 
   // 18-20: System controls & strict 4.2s battle-skip block
+  assert.equal(parseVoiceCommand('返回控制台').type, 'nav-console');
+  assert.equal(parseVoiceCommand('控制台').type, 'nav-console');
   assert.equal(parseVoiceCommand('校准').type, 'recenter');
   assert.equal(parseVoiceCommand('返回').type, 'back');
   assert.equal(parseVoiceCommand('退出游戏').type, 'exit');

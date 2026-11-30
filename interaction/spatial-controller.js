@@ -142,6 +142,13 @@ export class GazeAimController {
     this.lastReadingAt = null;
     this.gyroAt = null;
     this.basePose = null;
+    this.latestPose = null;
+    this.hubAnchor = null;
+    this.inModuleSpace = false;
+    this.worldYaw = 0;
+    this.worldPitch = 0;
+    this.moduleOriginYaw = 0;
+    this.moduleOriginPitch = 0;
     this.yawOffset = 0;
     this.pitchOffset = 0;
     this.yaw = 0;
@@ -215,10 +222,136 @@ export class GazeAimController {
 
   recenter() {
     this.center();
+    if (this.latestPose) {
+      this.basePose = [...this.latestPose];
+      this.yawOffset = 0;
+      this.pitchOffset = 0;
+    }
+    this.worldYaw = 0;
+    this.worldPitch = 0;
+    this.moduleOriginYaw = 0;
+    this.moduleOriginPitch = 0;
+    this.hubAnchor = this.inModuleSpace
+      ? null
+      : (this.basePose ? { basePose: [...this.basePose], yawOffset: 0, pitchOffset: 0 } : null);
     this.requireMove();
     if (this.simulated) {
       this.lastReadingAt = this.now();
     }
+    this.callbacks.onPoseUpdate?.(this.yaw, this.pitch);
+    this.wake();
+  }
+
+  // Snapshot the active console (bridge-hub) spatial world origin before entering a 2D module.
+  saveHubAnchor() {
+    if (this.basePose) {
+      this.hubAnchor = {
+        basePose: [...this.basePose],
+        yawOffset: this.yawOffset,
+        pitchOffset: this.pitchOffset,
+      };
+    } else if (!this.hubAnchor) {
+      this.hubAnchor = {
+        basePose: null,
+        yawOffset: 0,
+        pitchOffset: 0,
+      };
+    }
+  }
+
+  resetHubAnchor() {
+    this.hubAnchor = null;
+    this.worldYaw = 0;
+    this.worldPitch = 0;
+    this.moduleOriginYaw = 0;
+    this.moduleOriginPitch = 0;
+  }
+
+  // Enter a 2D module screen with the reticle centered at the user's current physical head pose,
+  // while keeping hubAnchor intact so exiting back to the 3D console restores the original world space.
+  enterModuleCenter() {
+    this.inModuleSpace = true;
+    this.x = this.width * 0.5;
+    this.y = this.height * 0.5;
+    this.targetX = this.x;
+    this.targetY = this.y;
+    this.yaw = 0;
+    this.pitch = 0;
+    this.yawOffset = 0;
+    this.pitchOffset = 0;
+    this.basePose = this.latestPose ? [...this.latestPose] : null;
+    this.moduleOriginYaw = this.worldYaw;
+    this.moduleOriginPitch = this.worldPitch;
+    this.firstFrame = false;
+    this.lastDrawn = null;
+    this.requireMove();
+    this.wake();
+  }
+
+  // Enter or return to the 3D bridge-hub console:
+  // - If a hub world anchor was previously established, restore it and immediately project the user's
+  //   current physical head pose into that original console coordinate frame.
+  // - Otherwise (first entry in this session), establish a centered hub world anchor at the current pose.
+  enterHubSpace() {
+    this.inModuleSpace = false;
+    if (this.hubAnchor) {
+      if (this.hubAnchor.basePose) {
+        this.basePose = [...this.hubAnchor.basePose];
+        this.yawOffset = this.hubAnchor.yawOffset;
+        this.pitchOffset = this.hubAnchor.pitchOffset;
+        if (this.latestPose) {
+          const relative = relativeGazeAngles(this.basePose, this.latestPose);
+          if (relative) {
+            const followed = applySoftEdgeFollow(
+              relative.yaw,
+              relative.pitch,
+              this.yawOffset,
+              this.pitchOffset,
+            );
+            this.yaw = followed.yaw;
+            this.pitch = followed.pitch;
+            this.yawOffset = followed.yawOffset;
+            this.pitchOffset = followed.pitchOffset;
+          }
+        }
+      } else {
+        this.yaw = clamp(this.worldYaw, -GAZE_CONFIG.gyroMaxYawRad, GAZE_CONFIG.gyroMaxYawRad);
+        this.pitch = clamp(this.worldPitch, -GAZE_CONFIG.gyroMaxPitchRad, GAZE_CONFIG.gyroMaxPitchRad);
+        this.yawOffset = this.yaw;
+        this.pitchOffset = this.pitch;
+      }
+    } else {
+      this.yaw = 0;
+      this.pitch = 0;
+      this.yawOffset = 0;
+      this.pitchOffset = 0;
+      this.worldYaw = 0;
+      this.worldPitch = 0;
+      this.moduleOriginYaw = 0;
+      this.moduleOriginPitch = 0;
+      this.basePose = this.latestPose ? [...this.latestPose] : null;
+      this.hubAnchor = {
+        basePose: this.basePose ? [...this.basePose] : null,
+        yawOffset: 0,
+        pitchOffset: 0,
+      };
+    }
+
+    const mapped = anglesToCursor(this.yaw, this.pitch, this.width, this.height);
+    this.x = mapped.x;
+    this.y = mapped.y;
+    this.targetX = mapped.x;
+    this.targetY = mapped.y;
+    this.clearCanvas();
+    this.lastDrawn = { visible: false };
+    this.requireMove();
+    this.callbacks.onPoseUpdate?.(this.yaw, this.pitch);
+  }
+
+  // Wake immediately from low-frequency external-canvas watchdog when switching back to a 2D module.
+  wake() {
+    if (!this.active || this.fallback || this.canvasUnavailable) return;
+    this.queueNextFrame(0);
   }
 
   requireMove() {
@@ -282,6 +415,13 @@ export class GazeAimController {
     this.latchedId = '';
     this.repeatCooldownUntil = 0;
     this.blockedAt = null;
+    this.latestPose = null;
+    this.hubAnchor = null;
+    this.inModuleSpace = false;
+    this.worldYaw = 0;
+    this.worldPitch = 0;
+    this.moduleOriginYaw = 0;
+    this.moduleOriginPitch = 0;
     this.simulated = false;
     this.sensorKind = '';
     this.setMode('idle');
@@ -339,7 +479,13 @@ export class GazeAimController {
 
   sensorFailed(kind) {
     this.stopSensor();
+    this.latestPose = null;
+    this.hubAnchor = null;
     this.anchorToCursor();
+    this.worldYaw = this.yaw;
+    this.worldPitch = this.pitch;
+    this.moduleOriginYaw = 0;
+    this.moduleOriginPitch = 0;
     if (!this.active) return;
 
     if (kind === 'absolute') {
@@ -398,6 +544,7 @@ export class GazeAimController {
     if (kind !== 'gyro') {
       const pose = normalizedQuaternion(sensor.quaternion);
       if (!pose) return;
+      this.latestPose = pose;
       if (!this.basePose) {
         this.basePose = pose;
         this.yawOffset = this.yaw;
@@ -415,6 +562,10 @@ export class GazeAimController {
       this.pitch = followed.pitch;
       this.yawOffset = followed.yawOffset;
       this.pitchOffset = followed.pitchOffset;
+      if (!this.inModuleSpace) {
+        this.worldYaw = this.yaw;
+        this.worldPitch = this.pitch;
+      }
     } else {
       const gx = Number(sensor.x);
       const gy = Number(sensor.y);
@@ -423,22 +574,42 @@ export class GazeAimController {
       const gap = this.gyroAt === null ? 0 : now - this.gyroAt;
       const elapsed = gap > 0 && gap <= this.readingGapMs ? Math.min(gap / 1000, 0.05) : 0;
       this.gyroAt = now;
-      this.yaw = clamp(
-        this.yaw - gy * elapsed,
-        -GAZE_CONFIG.gyroMaxYawRad,
-        GAZE_CONFIG.gyroMaxYawRad,
-      );
-      this.pitch = clamp(
-        this.pitch + gx * elapsed,
-        -GAZE_CONFIG.gyroMaxPitchRad,
-        GAZE_CONFIG.gyroMaxPitchRad,
-      );
+      const dYaw = -gy * elapsed;
+      const dPitch = gx * elapsed;
+      this.worldYaw = clamp(this.worldYaw + dYaw, -Math.PI, Math.PI);
+      this.worldPitch = clamp(this.worldPitch + dPitch, -Math.PI * 0.5, Math.PI * 0.5);
+      if (this.inModuleSpace) {
+        this.yaw = clamp(
+          this.yaw + dYaw,
+          -GAZE_CONFIG.gyroMaxYawRad,
+          GAZE_CONFIG.gyroMaxYawRad,
+        );
+        this.pitch = clamp(
+          this.pitch + dPitch,
+          -GAZE_CONFIG.gyroMaxPitchRad,
+          GAZE_CONFIG.gyroMaxPitchRad,
+        );
+      } else {
+        this.worldYaw = clamp(
+          this.worldYaw,
+          -GAZE_CONFIG.gyroMaxYawRad,
+          GAZE_CONFIG.gyroMaxYawRad,
+        );
+        this.worldPitch = clamp(
+          this.worldPitch,
+          -GAZE_CONFIG.gyroMaxPitchRad,
+          GAZE_CONFIG.gyroMaxPitchRad,
+        );
+        this.yaw = this.worldYaw;
+        this.pitch = this.worldPitch;
+      }
     }
 
     this.lastReadingAt = now;
     const mapped = anglesToCursor(this.yaw, this.pitch, this.width, this.height);
     this.targetX = mapped.x;
     this.targetY = mapped.y;
+    this.callbacks.onPoseUpdate?.(this.yaw, this.pitch);
 
     if (this.mode !== 'active') {
       this.setMode('active');
@@ -454,7 +625,10 @@ export class GazeAimController {
     const angles = cursorToAngles(this.targetX, this.targetY, this.width, this.height);
     this.yaw = angles.yaw;
     this.pitch = angles.pitch;
+    this.worldYaw = angles.yaw;
+    this.worldPitch = angles.pitch;
     this.lastReadingAt = now;
+    this.callbacks.onPoseUpdate?.(this.yaw, this.pitch);
     if (this.mode !== 'active') {
       this.setMode('active');
     }
@@ -462,12 +636,22 @@ export class GazeAimController {
 
   setSimulatedAngles(yawRad, pitchRad, now = this.now()) {
     if (!this.active || this.fallback) return;
-    this.yaw = clamp(Number(yawRad) || 0, -GAZE_CONFIG.gyroMaxYawRad, GAZE_CONFIG.gyroMaxYawRad);
-    this.pitch = clamp(Number(pitchRad) || 0, -GAZE_CONFIG.gyroMaxPitchRad, GAZE_CONFIG.gyroMaxPitchRad);
+    const nextWorldYaw = clamp(Number(yawRad) || 0, -GAZE_CONFIG.gyroMaxYawRad, GAZE_CONFIG.gyroMaxYawRad);
+    const nextWorldPitch = clamp(Number(pitchRad) || 0, -GAZE_CONFIG.gyroMaxPitchRad, GAZE_CONFIG.gyroMaxPitchRad);
+    this.worldYaw = nextWorldYaw;
+    this.worldPitch = nextWorldPitch;
+    if (this.inModuleSpace) {
+      this.yaw = clamp(nextWorldYaw - this.moduleOriginYaw, -GAZE_CONFIG.gyroMaxYawRad, GAZE_CONFIG.gyroMaxYawRad);
+      this.pitch = clamp(nextWorldPitch - this.moduleOriginPitch, -GAZE_CONFIG.gyroMaxPitchRad, GAZE_CONFIG.gyroMaxPitchRad);
+    } else {
+      this.yaw = nextWorldYaw;
+      this.pitch = nextWorldPitch;
+    }
     const mapped = anglesToCursor(this.yaw, this.pitch, this.width, this.height);
     this.targetX = mapped.x;
     this.targetY = mapped.y;
     this.lastReadingAt = now;
+    this.callbacks.onPoseUpdate?.(this.yaw, this.pitch);
     if (this.mode !== 'active') {
       this.setMode('active');
     }
@@ -487,7 +671,7 @@ export class GazeAimController {
     this.callbacks.onFocusChange?.(nextId, target || null);
   }
 
-  queueNextFrame() {
+  queueNextFrame(delayMs = GAZE_CONFIG.frameIntervalMs) {
     if (!this.active || this.fallback || this.canvasUnavailable) return;
     if (this.frameHandle) {
       this.cancelFrame(this.frameHandle);
@@ -496,11 +680,12 @@ export class GazeAimController {
     this.frameHandle = this.scheduleFrame(() => {
       this.frameHandle = null;
       this.step();
-    });
+    }, delayMs);
   }
 
   step(now = this.now()) {
     if (!this.active) return;
+    const frameStart = this.now();
 
     // Watchdog: if current sensor tier delivers no reading within 900ms, fall back to next tier.
     if (!this.simulated && this.sensor) {
@@ -509,6 +694,20 @@ export class GazeAimController {
         this.sensorFailed(this.sensorKind);
         if (!this.active || this.fallback) return;
       }
+    }
+
+    // When an external spatial canvas (e.g. pseudo-3D bridge console) owns rendering & dwell,
+    // throttle this loop to a low-frequency sensor watchdog (pose updates already stream directly
+    // from readSensor / setSimulatedAngles) to avoid competing 30Hz timers on Rokid Glasses.
+    if (this.callbacks.isExternalCanvas?.()) {
+      if (this.lastDrawn?.visible) {
+        this.clearCanvas();
+        this.lastDrawn = { visible: false };
+      }
+      if (this.active && !this.fallback && !this.canvasUnavailable) {
+        this.queueNextFrame(240);
+      }
+      return;
     }
 
     if (!this.context && typeof this.callbacks.createCanvas === 'function') {
@@ -644,7 +843,8 @@ export class GazeAimController {
     }
 
     if (this.active && !this.fallback && !this.canvasUnavailable) {
-      this.queueNextFrame();
+      const elapsed = Math.max(0, this.now() - frameStart);
+      this.queueNextFrame(Math.max(8, GAZE_CONFIG.frameIntervalMs - elapsed));
     }
   }
 }

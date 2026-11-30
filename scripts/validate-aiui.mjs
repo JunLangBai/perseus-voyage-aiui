@@ -18,6 +18,7 @@ const requiredFiles = [
   'styles/app.css',
   'interaction/gaze.js',
   'interaction/bridge-spatial.js',
+  'interaction/bridge-console.js',
   'interaction/starfield.js',
   'interaction/temple.js',
   'interaction/spatial-controller.js',
@@ -28,7 +29,8 @@ const requiredFiles = [
   'ui/view-model.js',
   'ui/focus-targets.js',
   'assets/hud/cockpit-frame.png',
-  'assets/hud/starfield-disc.png',
+  'assets/hud/starfield-disc-inner.png',
+  'assets/hud/starfield-disc-outer.png',
   'assets/icons/iso-population.png',
   'assets/icons/iso-energy.png',
   'assets/icons/iso-alloy.png',
@@ -187,9 +189,6 @@ if (/\bperspective\s*:|translate3d|rotate3d|rotateX|rotateY/.test(appStyles)) {
 if (/\bbox-shadow\s*:/.test(appStyles)) {
   fail('box-shadow blur found in styles/app.css; avoid expensive shadow fills on Rokid Glasses');
 }
-if (!/\.bridge-track\s*\{[\s\S]*?transition:\s*transform/.test(appStyles)) {
-  fail('bridge-track must define a smooth horizontal transform transition');
-}
 if (!/\.starfield-track\s*\{[\s\S]*?transition:\s*transform/.test(appStyles)) {
   fail('starfield-track must define a smooth horizontal transform transition');
 }
@@ -199,6 +198,9 @@ if (!/<scroll-view[^>]+class="viewport"/.test(ink)) {
 if (!/<canvas[^>]+id="gazeCanvas"/.test(ink)) {
   fail('Page must render the full-screen gazeCanvas overlay for gaze reticle drawing');
 }
+if (!/<canvas[^>]+id="bridgeConsoleCanvas"/.test(ink)) {
+  fail('Page must render the pseudo-3D bridgeConsoleCanvas for the 3-panel spatial console');
+}
 if (!/onKeyDown\(event\)/.test(setupMatch?.[1] || '') || !/onKeyUp\(event\)/.test(setupMatch?.[1] || '')) {
   fail('Page must implement onKeyDown and onKeyUp for Rokid temple signals');
 }
@@ -207,6 +209,10 @@ for (const handler of [
   'applyTempleIntent',
   'toggleControlMode',
   'selectStarfieldSector',
+  'goBridgeConsole',
+  'expandBridgeZone',
+  'handleConsoleFocusChange',
+  'handleConsoleConfirm',
   'handleGazeFocusChange',
   'handleGazeConfirm',
 ]) {

@@ -4,7 +4,7 @@
 
 import * as Game from '../game/engine.js';
 import { PLANETS } from '../game/content.js';
-import { BRIDGE_ZONES, getBridgeZoneMeta, isBridgeZone } from '../interaction/bridge-spatial.js';
+import { isBridgeHub, isBridgeZone } from '../interaction/bridge-spatial.js';
 import { normalizeSectorIndex, sectorPlanets, STARFIELD_SECTORS } from '../interaction/starfield.js';
 import { DEFAULT_VIEWPORT } from './gaze-layout.js';
 import { ownerLabel, PLANET_BY_ID } from './view-model.js';
@@ -82,23 +82,53 @@ export function buildFocusTargets(screen, game, ui = {}, actions = {}) {
     return targets;
   }
 
-  // Three-Pane Bridge Hub: top navigation tabs are ALWAYS included so both
-  // gaze mode and temple mode can switch panes smoothly without head-turn locking.
-  if (isBridgeZone(screen)) {
-    const addBridgeNavigationTabs = () => {
-      BRIDGE_ZONES.forEach((zoneId) => {
-        if (zoneId === screen) return;
-        const meta = getBridgeZoneMeta(zoneId);
-        add({
-          id: `bridge-tab-${zoneId}`,
-          label: `切至 ${meta.shortLabel}`,
-          run: call('goBridgeZone', { zone: zoneId }),
-        });
-      });
+  // Pseudo-3D Spatial Bridge Console: 3 side-by-side holographic panels + 2 lower dock utilities
+  if (isBridgeHub(screen)) {
+    const hasExpedition = Boolean(game?.fleet?.expedition);
+    add({
+      id: 'bridge-hub-left',
+      label: '展开 01 左舷总览',
+      run: call('expandBridgeZone', { zone: 'bridge-left' }),
+    });
+    add({
+      id: 'bridge-hub-center',
+      label: '展开 02 中枢星盘',
+      default: true,
+      run: call('expandBridgeZone', { zone: 'bridge-center' }),
+    });
+    add({
+      id: 'bridge-hub-right',
+      label: '展开 03 右舷舰队',
+      run: call('expandBridgeZone', { zone: 'bridge-right' }),
+    });
+    add({
+      id: 'bridge-hub-menu',
+      label: '打开系统菜单',
+      run: call('goMenu'),
+    });
+    if (hasExpedition) {
       add({
-        id: 'bridge-tab-menu',
-        label: '打开主菜单',
-        run: call('goMenu'),
+        id: 'bridge-hub-secondary',
+        label: '查看远征航行详情',
+        run: call('goTravel'),
+      });
+    } else {
+      add({
+        id: 'bridge-hub-secondary',
+        label: ui.voiceListening ? '停止语音聆听' : '语音指令',
+        run: call('triggerVoiceListen'),
+      });
+    }
+    return targets;
+  }
+
+  // Expanded Fixed Bridge Panels: head-locked workspace with explicit "返回控制台" button
+  if (isBridgeZone(screen)) {
+    const addReturnConsole = () => {
+      add({
+        id: 'bridge-back-console',
+        label: '返回控制台',
+        run: call('goBridgeConsole', { fromZone: screen }),
       });
     };
 
@@ -110,7 +140,7 @@ export function buildFocusTargets(screen, game, ui = {}, actions = {}) {
         default: true,
         run: call('goMail'),
       });
-      addBridgeNavigationTabs();
+      addReturnConsole();
       return targets;
     }
 
@@ -128,12 +158,12 @@ export function buildFocusTargets(screen, game, ui = {}, actions = {}) {
           run: call('goTravel'),
         });
       }
-      addBridgeNavigationTabs();
       add({
         id: 'bridge-voice-listen',
         label: ui.voiceListening ? '停止语音聆听' : '语音指令',
         run: call('triggerVoiceListen'),
       });
+      addReturnConsole();
       return targets;
     }
 
@@ -154,7 +184,7 @@ export function buildFocusTargets(screen, game, ui = {}, actions = {}) {
       label: '阵营贸易',
       run: call('goTrade'),
     });
-    addBridgeNavigationTabs();
+    addReturnConsole();
     return targets;
   }
 

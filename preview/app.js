@@ -20,10 +20,17 @@ import {
   templeIntent,
 } from '../interaction/temple.js';
 import {
+  BRIDGE_HUB_SCREEN,
   degToRad,
+  isBridgeHub,
   isBridgeZone,
   normalizeBridgeZone,
+  radToDeg,
 } from '../interaction/bridge-spatial.js';
+import {
+  BridgeConsoleController,
+  getSlotByZone,
+} from '../interaction/bridge-console.js';
 import {
   nextRecommendedPlanet,
   normalizeSectorIndex,
@@ -115,6 +122,8 @@ class GlassesPreview {
     const params = new URLSearchParams(window.location.search);
     if (params.get('portrait') === '1' && elements.wrap) {
       elements.wrap.classList.add('portrait');
+      const sizeSpan = elements.wrap.querySelector('.preview-label span:first-child');
+      if (sizeSpan) sizeSpan.textContent = 'ROKID AIUI / 360 × 480 立体星轨全息舰桥';
     }
     this.viewport = normalizeViewport(
       elements.app?.clientWidth || (params.get('portrait') === '1' ? 360 : 480),
@@ -170,12 +179,14 @@ class GlassesPreview {
       gazeFocusLabel: '',
     };
 
-    this.resumeScreen = 'bridge-left';
+    this.resumeScreen = BRIDGE_HUB_SCREEN;
     this.ambientTickerText = '深空中继在线';
     this.lastFocusContextKey = '';
     this.focusIndex = -1;
     this.focusTargetId = '';
     this.pendingTapTargetId = '';
+    this.pendingCollapseZone = '';
+    this.latestVm = null;
     this.lastActionExecutedAt = 0;
     this.templeInputState = createTempleInputState();
     this.singleTapTimer = null;
@@ -191,11 +202,40 @@ class GlassesPreview {
     this.simPitchDeg = 0;
     this.cutscene = new CutscenePlayer({ frameMs: 48 });
 
+    this.bridgeConsole = new BridgeConsoleController({
+      width: Math.max(220, this.viewport.width - 24),
+      height: Math.max(180, this.viewport.height - 36),
+      createCanvas: () => elements.viewport.querySelector('#bridgeConsoleCanvas')?.getContext('2d') || null,
+      getViewModel: () => this.latestVm || {},
+      onFocusChange: (targetId, slot) => {
+        if (!this.isGazeControlActive() || this.ui.screen !== BRIDGE_HUB_SCREEN) return;
+        this.ui.gazeFocusId = targetId || '';
+        this.ui.gazeFocusLabel = slot
+          ? (slot.kind === 'panel' ? `展开 ${slot.ordinal} ${slot.title}` : slot.title)
+          : '';
+        this.render();
+      },
+      onConfirm: (targetId, slot) => {
+        if (!this.isGazeControlActive() || this.ui.screen !== BRIDGE_HUB_SCREEN) return false;
+        if (slot && slot.kind === 'panel' && slot.zone) {
+          this.goBridgeZone(slot.zone);
+          return true;
+        }
+        return this.activateTargetById(targetId, { fromGaze: true });
+      },
+    });
+
     this.gaze = new GazeAimController({
       width: this.viewport.width,
       height: this.viewport.height,
       createCanvas: () => elements.canvas?.getContext('2d') || null,
       isInteractive: () => this.ui.screen !== 'boot' && this.ui.screen !== 'battle',
+      isExternalCanvas: () => this.ui.screen === BRIDGE_HUB_SCREEN,
+      onPoseUpdate: (yaw, pitch) => {
+        if (this.ui.screen === BRIDGE_HUB_SCREEN && this.bridgeConsole?.active) {
+          this.bridgeConsole.setGazeAngles(yaw, pitch);
+        }
+      },
       getTargets: () => buildGazeTargets(this.ui.screen, this.game, this.ui, this.viewport),
       onModeChange: (mode) => {
         this.ui.gazeStarting = mode === 'starting';
@@ -264,7 +304,7 @@ class GlassesPreview {
     } else if (this.game.fleet.expedition) {
       this.resumeScreen = 'travel';
     } else {
-      this.resumeScreen = 'bridge-left';
+      this.resumeScreen = BRIDGE_HUB_SCREEN;
     }
 
     elements.app.addEventListener('pointermove', (event) => this.handlePointerMove(event));
@@ -285,6 +325,7 @@ class GlassesPreview {
       }
     });
     window.addEventListener('pagehide', () => {
+      this.bridgeConsole.stop();
       this.cutscene.stop();
       this.gaze.stop();
       this.stopTimers();
@@ -332,9 +373,25 @@ class GlassesPreview {
     }
   }
 
-  notifyGazeTransition() {
+  notifyGazeTransition(nextScreen = this.ui.screen, prevScreen = this.ui.screen) {
     if (this.gaze.active) {
-      this.gaze.requireMove();
+      if (nextScreen !== prevScreen) {
+        if (prevScreen === BRIDGE_HUB_SCREEN && nextScreen !== BRIDGE_HUB_SCREEN) {
+          this.gaze.saveHubAnchor();
+        }
+        if (nextScreen === BRIDGE_HUB_SCREEN) {
+          this.gaze.enterHubSpace();
+          this.simYawDeg = Math.max(-24, Math.min(24, Math.round(radToDeg(this.gaze.worldYaw))));
+          this.simPitchDeg = Math.max(-16, Math.min(16, Math.round(radToDeg(this.gaze.worldPitch))));
+          this.syncSliders();
+        } else if (nextScreen !== 'boot' && nextScreen !== 'battle') {
+          this.gaze.enterModuleCenter();
+        } else {
+          this.gaze.requireMove();
+        }
+      } else {
+        this.gaze.requireMove();
+      }
     }
     this.ui.gazeFocusId = '';
     this.ui.gazeFocusLabel = '';
@@ -365,8 +422,10 @@ class GlassesPreview {
     if (this.autoHarvest(now).ok) shouldPersist = true;
     if (shouldPersist) Game.persistState(this.game, this.storage);
     if (this.ui.screen === 'battle' || this.ui.screen === 'boot') return;
+    if (this.ui.screen === BRIDGE_HUB_SCREEN && this.bridgeConsole?.transition) return;
     const needsTickRender = shouldPersist
       || this.ui.screen === 'travel'
+      || this.ui.screen === BRIDGE_HUB_SCREEN
       || this.ui.screen === 'bridge-left'
       || (this.ui.screen === 'bridge-center' && Boolean(this.game.fleet?.expedition));
     if (needsTickRender) {
@@ -392,6 +451,15 @@ class GlassesPreview {
     const rect = elements.app.getBoundingClientRect();
     const x = event.clientX - rect.left;
     const y = event.clientY - rect.top;
+    if (this.ui.screen === BRIDGE_HUB_SCREEN) {
+      const yawDeg = Math.round(((x / this.viewport.width) - 0.5) * 44);
+      const pitchDeg = Math.round((0.5 - (y / this.viewport.height)) * 28);
+      this.simYawDeg = Math.max(-24, Math.min(24, yawDeg));
+      this.simPitchDeg = Math.max(-16, Math.min(16, pitchDeg));
+      this.gaze.setSimulatedAngles(degToRad(this.simYawDeg), degToRad(this.simPitchDeg));
+      this.syncSliders();
+      return;
+    }
     this.gaze.setSimulatedCursor(x, y);
     this.simYawDeg = Math.round(((x / this.viewport.width) - 0.5) * 38);
     this.simPitchDeg = Math.round((0.5 - (y / this.viewport.height)) * 28);
@@ -428,6 +496,7 @@ class GlassesPreview {
         this.showToast('已模拟传感器全部失效：自动降级为镜腿操控。');
       }
       this.render();
+      this.syncBridgeConsoleRuntime(this.latestVm);
       return;
     }
     if (action === 'swipe-up') this.dispatchTempleEvent('SwipeUp');
@@ -458,6 +527,10 @@ class GlassesPreview {
     this.syncSliders();
     if (this.isGazeControlActive()) {
       this.gaze.recenter();
+      if (this.ui.screen === BRIDGE_HUB_SCREEN && this.bridgeConsole?.active) {
+        this.bridgeConsole.setGazeAngles(0, 0);
+        this.bridgeConsole.requireMove();
+      }
       this.showToast('视线准星已校准回正。');
     } else {
       this.showToast('当前为镜腿操控模式，无需校准视线。');
@@ -469,7 +542,23 @@ class GlassesPreview {
     // Strict mode separation: in active gaze mode, direct mouse clicks are blocked
     // so the preview accurately demonstrates pure dwell confirmation.
     if (this.isGazeControlActive()) {
-      this.showToast('当前为视线控制模式：将指针移至按钮停留一圈确认（或点击下方切换镜腿）。');
+      this.showToast(
+        this.ui.screen === BRIDGE_HUB_SCREEN
+          ? '当前为视线模式：移动指针环视星盘、翼台与顶舱入口，停留 0.8 秒自动展开。'
+          : '当前为视线控制模式：将指针移至按钮停留一圈确认（或点击下方切换镜腿）。',
+      );
+      return;
+    }
+
+    // In temple mode on the pseudo-3D console, clicking a 3D card expands/activates it directly.
+    if (this.ui.screen === BRIDGE_HUB_SCREEN && event.target.id === 'bridgeConsoleCanvas') {
+      const rect = event.target.getBoundingClientRect();
+      const hitSlot = this.bridgeConsole.hitTestScreenPoint(event.clientX - rect.left, event.clientY - rect.top);
+      if (hitSlot) {
+        this.focusTargetId = hitSlot.id;
+        this.bridgeConsole.setTempleFocus(hitSlot.id);
+        this.activateTargetById(hitSlot.id);
+      }
       return;
     }
 
@@ -483,6 +572,7 @@ class GlassesPreview {
     if (action === 'reset') this.requestReset();
     if (action === 'exit') this.requestExit();
     if (action === 'start-colony') this.startColony(actionEl.dataset.planetId);
+    if (action === 'go-console') this.goBridgeConsole(actionEl.dataset.fromZone);
     if (action === 'go-bridge') this.goBridgeZone(actionEl.dataset.zone);
     if (action === 'go-menu') this.goMenu();
     if (action === 'go-starfield') this.goStarfield();
@@ -584,6 +674,8 @@ class GlassesPreview {
       requestReset: () => this.requestReset(),
       requestExit: () => this.requestExit(),
       startColony: ({ planetId }) => this.startColony(planetId),
+      expandBridgeZone: ({ zone }) => this.expandBridgeZone(zone),
+      goBridgeConsole: ({ fromZone }) => this.goBridgeConsole(fromZone),
       goBridgeZone: ({ zone }) => this.goBridgeZone(zone),
       goMenu: () => this.goMenu(),
       goStarfield: () => this.goStarfield(),
@@ -644,6 +736,9 @@ class GlassesPreview {
     this.focusIndex = nextIndex;
     this.focusTargetId = nextTarget.id;
     this.render();
+    if (this.ui.screen === BRIDGE_HUB_SCREEN && this.bridgeConsole?.active) {
+      this.bridgeConsole.setTempleFocus(nextTarget.id);
+    }
   }
 
   activateTargetById(targetId, options = {}) {
@@ -756,23 +851,57 @@ class GlassesPreview {
     this.cutscene.stop();
   }
 
+  syncBridgeConsoleRuntime(vm, forceRestart = false) {
+    if (this.ui.screen !== BRIDGE_HUB_SCREEN) {
+      this.bridgeConsole.stop();
+      return;
+    }
+    const width = vm?.viewportWidth || Math.max(220, this.viewport.width - 24);
+    const height = vm?.viewportHeight || Math.max(180, this.viewport.height - 36);
+    const isGaze = this.isGazeControlActive();
+    this.bridgeConsole.setViewport(width, height);
+    if (!this.bridgeConsole.active || forceRestart || this.bridgeConsole.isGazeMode !== isGaze) {
+      const collapseFromZone = this.pendingCollapseZone || '';
+      this.pendingCollapseZone = '';
+      this.bridgeConsole.start({
+        isGazeMode: isGaze,
+        initialYaw: isGaze ? this.gaze.yaw : 0,
+        initialPitch: isGaze ? this.gaze.pitch : 0,
+        initialFocusId: this.focusTargetId || 'bridge-hub-center',
+        collapseFromZone,
+      });
+    } else {
+      this.bridgeConsole.markDirty();
+    }
+  }
+
   setScreen(screen, direction = 'forward') {
+    const prevScreen = this.ui.screen;
     if (screen !== 'mail-detail') this.tts.stopLongPlayback();
     if (screen !== 'travel' && screen !== 'battle') this.cutscene.stop();
-    if (isBridgeZone(screen) && this.autoHarvest(Date.now()).ok) this.persist();
-    if (isBridgeZone(screen)) this.resumeScreen = screen;
-    this.notifyGazeTransition();
+    if (screen !== BRIDGE_HUB_SCREEN) this.bridgeConsole.stop({ skipClear: true });
+    if ((isBridgeHub(screen) || isBridgeZone(screen)) && this.autoHarvest(Date.now()).ok) this.persist();
+    if (isBridgeHub(screen) || isBridgeZone(screen)) this.resumeScreen = screen;
     this.ui.screen = screen;
-    this.ui.transitionClass = direction === 'back' ? 'slide-in-left' : 'slide-in-right';
+    this.notifyGazeTransition(screen, prevScreen);
+    this.ui.transitionClass = direction === 'expand'
+      ? 'panel-expand-in'
+      : direction === 'back'
+        ? 'slide-in-left'
+        : 'slide-in-right';
     this.ui.returnArmed = false;
     this.ui.resetArmed = false;
     this.render();
   }
 
   continueFromMenu() {
-    let screen = this.resumeScreen || (this.game.started ? 'bridge-left' : 'opening');
-    if (screen === 'travel' && !this.game?.fleet?.expedition) screen = 'bridge-center';
-    if (screen === 'result' && !this.ui.selectedResult && !this.game?.lastBattleResult) screen = 'bridge-center';
+    let screen = this.resumeScreen || (this.game.started ? BRIDGE_HUB_SCREEN : 'opening');
+    if (screen === 'travel' && !this.game?.fleet?.expedition) screen = BRIDGE_HUB_SCREEN;
+    if (screen === 'result' && !this.ui.selectedResult && !this.game?.lastBattleResult) screen = BRIDGE_HUB_SCREEN;
+    if (isBridgeHub(screen)) {
+      this.goBridgeConsole();
+      return;
+    }
     if (isBridgeZone(screen)) {
       this.goBridgeZone(screen);
       return;
@@ -785,7 +914,7 @@ class GlassesPreview {
   }
 
   goMenu() {
-    if (isBridgeZone(this.ui.screen)) this.resumeScreen = this.ui.screen;
+    if (isBridgeHub(this.ui.screen) || isBridgeZone(this.ui.screen)) this.resumeScreen = this.ui.screen;
     this.setScreen('menu', 'back');
   }
 
@@ -797,9 +926,10 @@ class GlassesPreview {
     this.persist();
     this.syncControlModeRuntime();
     this.render();
+    this.syncBridgeConsoleRuntime(this.latestVm, true);
     this.showToast(next === 'gaze'
-      ? '已切换为视线控制：移动视线瞄准目标停留一圈确认。'
-      : '已切换为镜腿操控：全程由镜腿上下滑与单击操作。');
+      ? '已切换为视线控制：注视全息台 0.8 秒展开。'
+      : '已切换为镜腿操控：镜腿上下滑与单击操作。');
   }
 
   cycleTtsMode() {
@@ -828,9 +958,40 @@ class GlassesPreview {
     this.game = result.state;
     this.autoHarvest(Date.now());
     this.persist();
-    this.resumeScreen = 'bridge-left';
-    this.setScreen('bridge-left', 'forward');
+    this.resumeScreen = BRIDGE_HUB_SCREEN;
+    this.pendingCollapseZone = '';
+    this.focusTargetId = 'bridge-hub-center';
+    this.lastFocusContextKey = '';
+    this.setScreen(BRIDGE_HUB_SCREEN, 'forward');
     this.showToast(result.message);
+  }
+
+  goBridgeConsole(fromZone = '') {
+    if (!this.game.started) {
+      this.setScreen('opening', 'forward');
+      return;
+    }
+    const sourceZone = isBridgeZone(fromZone)
+      ? fromZone
+      : (isBridgeZone(this.ui.screen) ? this.ui.screen : '');
+    this.pendingCollapseZone = sourceZone;
+    this.bridgeConsole.stop();
+    const slot = sourceZone ? getSlotByZone(sourceZone) : null;
+    this.focusTargetId = slot ? slot.id : 'bridge-hub-center';
+    this.lastFocusContextKey = '';
+    this.setScreen(BRIDGE_HUB_SCREEN, 'back');
+  }
+
+  expandBridgeZone(zone) {
+    const normalized = normalizeBridgeZone(zone, 'bridge-center');
+    const slot = getSlotByZone(normalized);
+    if (this.ui.screen === BRIDGE_HUB_SCREEN && slot && this.bridgeConsole?.active) {
+      this.bridgeConsole.triggerExpand(slot.id, () => {
+        this.goBridgeZone(normalized);
+      });
+      return;
+    }
+    this.goBridgeZone(normalized);
   }
 
   goBridgeZone(zone) {
@@ -838,14 +999,19 @@ class GlassesPreview {
       this.goMenu();
       return;
     }
+    if (zone === BRIDGE_HUB_SCREEN) {
+      this.goBridgeConsole();
+      return;
+    }
     if (!this.game.started) {
       this.setScreen('opening', 'forward');
       return;
     }
-    const normalized = normalizeBridgeZone(zone, 'bridge-left');
+    const normalized = normalizeBridgeZone(zone, 'bridge-center');
+    const fromHub = this.ui.screen === BRIDGE_HUB_SCREEN;
     this.focusTargetId = '';
     this.lastFocusContextKey = '';
-    this.setScreen(normalized, isBridgeZone(this.ui.screen) ? 'forward' : 'back');
+    this.setScreen(normalized, fromHub ? 'expand' : 'back');
   }
 
   selectStarfieldSector(sector) {
@@ -1152,6 +1318,7 @@ class GlassesPreview {
     this.ui.selectedResult = null;
     this.ui.resetArmed = false;
     this.resumeScreen = 'opening';
+    this.gaze.resetHubAnchor();
     this.setScreen('opening', 'forward');
     this.syncControlModeRuntime();
     this.showToast('存档已重置。');
@@ -1195,11 +1362,15 @@ class GlassesPreview {
       this.finishResult();
       return;
     }
-    if (isBridgeZone(screen) || screen === 'opening') {
+    if (isBridgeZone(screen)) {
+      this.goBridgeConsole(screen);
+      return;
+    }
+    if (isBridgeHub(screen) || screen === 'opening') {
       this.goMenu();
       return;
     }
-    this.goBridgeZone('bridge-left');
+    this.goBridgeConsole();
   }
 
   executeVoiceCommand(text) {
@@ -1220,6 +1391,7 @@ class GlassesPreview {
     if (cmd.type === 'aim-planet') { this.goStarfield(cmd.planetId); return true; }
     if (cmd.type === 'build-fleet') { this.buildFleet({ fromVoiceCommand: true }); return true; }
     if (cmd.type === 'repair-fleet') { this.repairFleet({ fromVoiceCommand: true }); return true; }
+    if (cmd.type === 'nav-console') { this.goBridgeConsole(); return true; }
     if (cmd.type === 'nav-starfield') { this.goStarfield(); return true; }
     if (cmd.type === 'nav-bridge') { this.goBridgeZone(cmd.zone); return true; }
     if (cmd.type === 'nav-trade') { this.goTrade(); return true; }
@@ -1245,6 +1417,7 @@ class GlassesPreview {
     this.ui.colonizeConfirmLabel = vm.colonizeConfirmLabel;
     this.ui.menuStarted = vm.menuStarted;
     this.ui.focusedPlanetId = vm.focusedPlanetId;
+    this.latestVm = vm;
 
     elements.app.className = `app-shell ${vm.isGazeControl ? 'mode-gaze' : 'mode-temple'}`;
     if (elements.canvas) {
@@ -1253,7 +1426,7 @@ class GlassesPreview {
 
     if (elements.sensorBadge) {
       elements.sensorBadge.textContent = vm.isGazeControl
-        ? '视线控制模式（准星停留确认）'
+        ? (vm.isBridgeHub ? '视线控制模式（环视星轨舰桥 · 停留展开）' : '视线控制模式（面板已固定 · 停留确认）')
         : vm.gazeFallback
           ? '传感器失效降级（镜腿接管）'
           : '镜腿操控模式（传感器已关闭）';
@@ -1308,6 +1481,7 @@ class GlassesPreview {
     }
 
     this.renderViewport(vm);
+    this.syncBridgeConsoleRuntime(vm);
     this.syncCutsceneRuntime(vm);
   }
 
@@ -1315,36 +1489,40 @@ class GlassesPreview {
     const f = (id) => (vm.focusTargetId === id ? 'focused' : '');
     const p = (id) => (vm.focusTargetId === id ? '▶ ' : '');
 
-    // Bridge 3-pane track: keep DOM mounted while switching between left/center/right so CSS transition slides smoothly!
-    if (vm.isBridge) {
-      if (this.mountedKind !== 'bridge') {
-        this.mountedKind = 'bridge';
+    // Pseudo-3D Spatial Bridge Console: keep canvas DOM mounted while on bridge-hub so 3D loop stays uninterrupted.
+    if (vm.isBridgeHub) {
+      if (this.mountedKind !== BRIDGE_HUB_SCREEN || !elements.viewport.querySelector('#bridgeConsoleCanvas')) {
+        this.mountedKind = BRIDGE_HUB_SCREEN;
         this.mountedSubKey = '';
         elements.viewport.innerHTML = `
-          <div class="bridge-viewport" style="height: ${vm.viewportHeight}px;">
-            <div class="bridge-track" id="bridge-track" style="width: ${vm.bridgeTrackWidth}px; transform: translateX(${vm.bridgeTrackX}px);">
-              <div class="bridge-pane" id="bridge-pane-left" style="width: ${vm.viewportWidth}px;"></div>
-              <div class="bridge-pane" id="bridge-pane-center" style="width: ${vm.viewportWidth}px;"></div>
-              <div class="bridge-pane" id="bridge-pane-right" style="width: ${vm.viewportWidth}px;"></div>
-            </div>
+          <div class="bridge-console-screen" style="height: ${vm.viewportHeight}px;">
+            <canvas
+              id="bridgeConsoleCanvas"
+              class="bridge-console-canvas"
+              width="${vm.viewportWidth}"
+              height="${vm.viewportHeight}"
+              style="width: ${vm.viewportWidth}px; height: ${vm.viewportHeight}px;"
+            ></canvas>
           </div>
         `;
       }
-      const track = elements.viewport.querySelector('#bridge-track');
-      if (track) {
-        track.style.width = `${vm.bridgeTrackWidth}px`;
-        track.style.transform = `translateX(${vm.bridgeTrackX}px)`;
-      }
-      const leftPane = elements.viewport.querySelector('#bridge-pane-left');
-      const centerPane = elements.viewport.querySelector('#bridge-pane-center');
-      const rightPane = elements.viewport.querySelector('#bridge-pane-right');
+      return;
+    }
 
-      if (leftPane) {
-        leftPane.innerHTML = `
-          <div class="screen screen-fill" style="height: ${vm.viewportHeight}px;">
+    // Expanded Fixed Bridge Panels: forward-facing head-locked workspaces with explicit "返回控制台" button.
+    if (vm.isBridge) {
+      const screen = this.ui.screen;
+      const shouldAnimate = this.mountedKind !== screen;
+      const animClass = shouldAnimate ? this.ui.transitionClass : '';
+      this.mountedKind = screen;
+      this.mountedSubKey = '';
+
+      if (screen === 'bridge-left') {
+        elements.viewport.innerHTML = `
+          <div class="screen screen-fill bridge-fixed-screen ${animClass}" style="height: ${vm.viewportHeight}px;">
             <div class="screen-head">
               <span class="screen-title">左舷 · 殖民总览</span>
-              <span class="screen-kicker">${vm.totalOwned}/10 行星</span>
+              <span class="screen-kicker">${vm.totalOwned}/10 行星 · 已固定</span>
             </div>
             <div class="harvest-status">
               <div class="claim-copy">
@@ -1363,15 +1541,22 @@ class GlassesPreview {
               <span class="screen-meta bridge-next-meta">下一目标 · ${escapeHtml(vm.nextObjective)}</span>
             </div>
             ${vm.maintenanceWarning ? '<span class="objective-line">[!] 维持资源不足，建造与维修已锁定。</span>' : ''}
+            <div class="screen-bottom-actions single">
+              <button class="action-button bottom-btn quiet ${f('bridge-back-console')}" data-action="go-console" data-from-zone="bridge-left">
+                ${p('bridge-back-console')}◄ 返回控制台
+              </button>
+            </div>
           </div>
         `;
+        return;
       }
-      if (centerPane) {
-        centerPane.innerHTML = `
-          <div class="screen screen-fill" style="height: ${vm.viewportHeight}px;">
+
+      if (screen === 'bridge-center') {
+        elements.viewport.innerHTML = `
+          <div class="screen screen-fill bridge-fixed-screen ${animClass}" style="height: ${vm.viewportHeight}px;">
             <div class="screen-head">
               <span class="screen-title">中枢 · 星域指挥</span>
-              <span class="screen-kicker">${vm.totalOwned}/10 行星</span>
+              <span class="screen-kicker">${vm.totalOwned}/10 行星 · 已固定</span>
             </div>
             <div class="bridge-metrics-row">
               <div class="bridge-metric"><span class="bridge-metric-key">已占领</span><span class="bridge-metric-val">${vm.totalOwned}/10</span></div>
@@ -1405,48 +1590,59 @@ class GlassesPreview {
                 ${p('bridge-voice-listen')}${vm.voiceListening ? '聆听中...' : '语音指令'}
               </button>
             </div>
-          </div>
-        `;
-      }
-      if (rightPane) {
-        rightPane.innerHTML = `
-          <div class="screen screen-fill" style="height: ${vm.viewportHeight}px;">
-            <div class="screen-head">
-              <span class="screen-title">右舷 · 舰队贸易</span>
-              <span class="screen-kicker">科研 ${vm.researchValue} · 成本 ${vm.researchCostLabel}</span>
-            </div>
-            <div class="fleet-hero">
-              <img class="iso-icon iso-icon-lg" src="/assets/icons/iso-ships.png" alt="" />
-              <span class="fleet-hero-number">${vm.availableShips}</span>
-              <span class="fleet-hero-copy">总量 ${vm.totalShips} · ${escapeHtml(vm.fleetDamageLabel)}</span>
-            </div>
-            <div class="fleet-action-row-3">
-              <button class="action-button primary fleet-btn ${f('bridge-right-build')}" data-action="build">${p('bridge-right-build')}建造 20</button>
-              <button class="action-button fleet-btn ${f('bridge-right-repair')}" data-action="repair">${p('bridge-right-repair')}维修 10</button>
-              <button class="action-button quiet fleet-btn ${f('bridge-right-trade')}" data-action="go-trade">${p('bridge-right-trade')}阵营贸易</button>
-            </div>
-            <div class="fleet-meta-block">
-              <span class="fleet-cost-inline">建造：${escapeHtml(vm.buildCostLine)}</span>
-              <span class="fleet-cost-inline">维修：${escapeHtml(vm.repairCostLine)}</span>
-              <span class="fleet-cost-inline">阵营关系：${escapeHtml(vm.relationLine)}</span>
-              ${vm.maintenanceWarning ? '<span class="objective-line">[!] 维持资源不足，建造与维修已锁定。</span>' : ''}
+            <div class="screen-bottom-actions single">
+              <button class="action-button bottom-btn quiet ${f('bridge-back-console')}" data-action="go-console" data-from-zone="bridge-center">
+                ${p('bridge-back-console')}◄ 返回控制台
+              </button>
             </div>
           </div>
         `;
+        return;
       }
+
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill bridge-fixed-screen ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="screen-head">
+            <span class="screen-title">右舷 · 舰队贸易</span>
+            <span class="screen-kicker">科研 ${vm.researchValue} · ${vm.researchCostLabel} · 已固定</span>
+          </div>
+          <div class="fleet-hero">
+            <img class="iso-icon iso-icon-lg" src="/assets/icons/iso-ships.png" alt="" />
+            <span class="fleet-hero-number">${vm.availableShips}</span>
+            <span class="fleet-hero-copy">总量 ${vm.totalShips} · ${escapeHtml(vm.fleetDamageLabel)}</span>
+          </div>
+          <div class="fleet-action-row-3">
+            <button class="action-button primary fleet-btn ${f('bridge-right-build')}" data-action="build">${p('bridge-right-build')}建造 20</button>
+            <button class="action-button fleet-btn ${f('bridge-right-repair')}" data-action="repair">${p('bridge-right-repair')}维修 10</button>
+            <button class="action-button quiet fleet-btn ${f('bridge-right-trade')}" data-action="go-trade">${p('bridge-right-trade')}阵营贸易</button>
+          </div>
+          <div class="fleet-meta-block">
+            <span class="fleet-cost-inline">建造：${escapeHtml(vm.buildCostLine)}</span>
+            <span class="fleet-cost-inline">维修：${escapeHtml(vm.repairCostLine)}</span>
+            <span class="fleet-cost-inline">阵营关系：${escapeHtml(vm.relationLine)}</span>
+            ${vm.maintenanceWarning ? '<span class="objective-line">[!] 维持资源不足，建造与维修已锁定。</span>' : ''}
+          </div>
+          <div class="screen-bottom-actions single">
+            <button class="action-button bottom-btn quiet ${f('bridge-back-console')}" data-action="go-console" data-from-zone="bridge-right">
+              ${p('bridge-back-console')}◄ 返回控制台
+            </button>
+          </div>
+        </div>
+      `;
       return;
     }
 
-    // Starfield 2-sector track: fixed 2.5D perspective PNG backdrop stays permanently in-viewport for both sectors!
+    // Starfield 2-sector track: distinct in-viewport 2.5D PNG backdrops with directional slide-in!
     if (this.ui.screen === 'starfield') {
       if (this.mountedKind !== 'starfield') {
         this.mountedKind = 'starfield';
         this.mountedSubKey = '';
+        this.lastStarfieldBgSector = -1;
         elements.viewport.innerHTML = `
           <div class="screen screen-fill starfield-screen ${this.ui.transitionClass}" style="height: ${vm.viewportHeight}px;">
             <div class="starfield-nav" id="sf-nav"></div>
             <div class="starfield-stage" style="height: ${vm.starfieldStageHeight}px;">
-              <img class="starfield-bg-img" src="/assets/hud/starfield-disc.png" alt="" style="width: ${vm.starfieldStageWidth}px; height: ${vm.starfieldStageHeight}px;" />
+              <div id="sf-bg-slot"></div>
               <span class="starfield-sector-code" id="sf-code"></span>
               <div class="starfield-track" id="sf-track" style="width: ${vm.starfieldTrackWidth}px; height: ${vm.starfieldStageHeight}px; transform: translateX(${vm.starfieldTrackX}px);">
                 <div class="starfield-sector-pane" id="sf-pane-0" style="width: ${vm.starfieldStageWidth}px; height: ${vm.starfieldStageHeight}px;">
@@ -1461,11 +1657,21 @@ class GlassesPreview {
           </div>
         `;
       }
+      if (this.lastStarfieldBgSector !== vm.starfieldSector) {
+        const bgSlot = elements.viewport.querySelector('#sf-bg-slot');
+        if (bgSlot) {
+          const isOuter = vm.starfieldSector === 1;
+          const src = isOuter ? '/assets/hud/starfield-disc-outer.png' : '/assets/hud/starfield-disc-inner.png';
+          const anim = isOuter ? 'slide-in-right' : 'slide-in-left';
+          bgSlot.innerHTML = `<img class="starfield-bg-img ${anim}" src="${src}" alt="" style="width: ${vm.starfieldStageWidth}px; height: ${vm.starfieldStageHeight}px;" />`;
+        }
+        this.lastStarfieldBgSector = vm.starfieldSector;
+      }
       const code = elements.viewport.querySelector('#sf-code');
       if (code) {
         code.textContent = vm.starfieldSector === 1
-          ? 'SEC-02 · DEEP RIM // ORBITAL PROJECTION'
-          : 'SEC-01 · ELEV 30° // ORBITAL PROJECTION';
+          ? 'SEC-02 · DEEP RIM // HEX GRAVITY WELL'
+          : 'SEC-01 · COLONY BELT // ORBITAL DISC';
       }
       const nav = elements.viewport.querySelector('#sf-nav');
       if (nav) {
@@ -1565,7 +1771,7 @@ class GlassesPreview {
             <span class="screen-title">建立第一座殖民地</span>
             <span class="screen-kicker">选择初始据点</span>
           </div>
-          <span class="screen-copy opening-copy-bar">${vm.isGazeControl ? '瞄准初始行星停留一圈确认并进入左舷舰桥。' : '镜腿上下滑选择初始行星，单击确认进入左舷舰桥。'}</span>
+          <span class="screen-copy opening-copy-bar">${vm.isGazeControl ? '瞄准初始行星停留一圈确认并进入全息控制台。' : '镜腿上下滑选择初始行星，单击确认进入全息控制台。'}</span>
           <div class="opening-list">
             ${vm.openingPlanets.map((item) => `
               <button class="${item.rowClass}" data-action="start-colony" data-planet-id="${item.id}">

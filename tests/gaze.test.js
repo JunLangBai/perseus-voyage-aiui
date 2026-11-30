@@ -358,3 +358,172 @@ test('cutscene renderer draws warp tunnel, colonization CG, and orbital battle C
   assert.equal(ctx.calls.filter(([name]) => name === 'flush').length, 2);
 });
 
+function multiplyQuat(left, right) {
+  const [lx, ly, lz, lw] = left;
+  const [rx, ry, rz, rw] = right;
+  return [
+    lw * rx + lx * rw + ly * rz - lz * ry,
+    lw * ry - lx * rz + ly * rw + lz * rx,
+    lw * rz + lx * ry - ly * rx + lz * rw,
+    lw * rw - lx * rx - ly * ry - lz * rz,
+  ];
+}
+
+function yawPitchQuaternion(yawDeg, pitchDeg) {
+  const qYaw = axisAngleQuaternion([0, 1, 0], radians(-yawDeg));
+  const qPitch = axisAngleQuaternion([1, 0, 0], radians(pitchDeg));
+  return multiplyQuat(qYaw, qPitch);
+}
+
+test('GazeAimController centers reticle on module entry and restores original hub spatial space on return (quaternion + gyro + simulated)', () => {
+  // 1. Quaternion sensor path: look top-left -> enter Settings (centered!) -> shift head to bottom-right -> return to console (bottom-right!)
+  let clock = 1000;
+  const createdSensors = [];
+  const delays = [];
+  let onHub = true;
+  const ctx = createFakeCanvasContext();
+  const env = {
+    AbsoluteOrientationSensor: class extends FakeSensor {
+      constructor(opts) {
+        super(opts);
+        createdSensors.push(this);
+      }
+    },
+  };
+  const ctrl = new GazeAimController({
+    env,
+    width: 480,
+    height: 352,
+    now: () => clock,
+    scheduleFrame: (_fn, delayMs) => {
+      delays.push(delayMs);
+      return { id: delays.length };
+    },
+    cancelFrame: () => {},
+    createCanvas: () => ctx,
+    isExternalCanvas: () => onHub,
+  });
+
+  ctrl.start();
+  const sensor = createdSensors[0];
+  sensor.hasReading = true;
+
+  // Establish initial hub origin facing straight ahead (0°, 0°)
+  sensor.quaternion = yawPitchQuaternion(0, 0);
+  sensor.emit('reading');
+  ctrl.enterHubSpace();
+  assert.ok(Math.abs(ctrl.yaw) < 0.01 && Math.abs(ctrl.pitch) < 0.01);
+
+  // External canvas watchdog throttles to low frequency (240ms) to avoid 30Hz timer contention
+  ctrl.step(clock);
+  assert.equal(delays[delays.length - 1], 240);
+
+  // User looks at top-left Settings pod (-17° yaw, +10° pitch)
+  sensor.quaternion = yawPitchQuaternion(-17, 10);
+  clock += 33;
+  sensor.emit('reading');
+  assert.ok(degrees(ctrl.yaw) < -15 && degrees(ctrl.pitch) > 8);
+
+  // Enter Settings module: save hub anchor, center reticle at (240, 176), and wake immediately (0ms)
+  onHub = false;
+  ctrl.saveHubAnchor();
+  ctrl.enterModuleCenter();
+  assert.equal(ctrl.x, 240);
+  assert.equal(ctrl.y, 176);
+  assert.equal(ctrl.yaw, 0);
+  assert.equal(ctrl.pitch, 0);
+  assert.equal(delays[delays.length - 1], 0, 'entering module must wake gaze loop immediately');
+
+  // Even while head is still physically at top-left (-17°, +10°), reticle stays dead-center in Settings!
+  clock += 33;
+  sensor.emit('reading');
+  assert.ok(Math.abs(ctrl.targetX - 240) < 1 && Math.abs(ctrl.targetY - 176) < 1);
+
+  // While operating inside Settings, user's gaze shifts toward the original console's bottom-right (+18° yaw, -7° pitch)
+  sensor.quaternion = yawPitchQuaternion(18, -7);
+  clock += 33;
+  sensor.emit('reading');
+
+  // Navigating to a nested sub-module re-centers again WITHOUT overwriting saved hubAnchor
+  ctrl.enterModuleCenter();
+  assert.equal(ctrl.x, 240);
+  assert.equal(ctrl.y, 176);
+
+  // Return to main console: restores original hub space -> user is looking at bottom-right (+18°, -7°)!
+  onHub = true;
+  ctrl.enterHubSpace();
+  assert.ok(Math.abs(degrees(ctrl.yaw) - 18) < 1.2, `expected restored hub yaw ~+18°, got ${degrees(ctrl.yaw).toFixed(2)}°`);
+  assert.ok(Math.abs(degrees(ctrl.pitch) + 7) < 1.2, `expected restored hub pitch ~-7°, got ${degrees(ctrl.pitch).toFixed(2)}°`);
+  ctrl.stop();
+
+  // 2. Simulated angles path (preview yaw/pitch sliders): same behavior
+  const simCtrl = new GazeAimController({
+    width: 480,
+    height: 352,
+    now: () => clock,
+    scheduleFrame: () => ({ id: 1 }),
+    cancelFrame: () => {},
+    createCanvas: () => ctx,
+  });
+  simCtrl.start({ simulated: true });
+  simCtrl.enterHubSpace();
+  simCtrl.setSimulatedAngles(radians(-17), radians(10), clock);
+  simCtrl.saveHubAnchor();
+  simCtrl.enterModuleCenter();
+  assert.equal(simCtrl.x, 240);
+  assert.equal(simCtrl.y, 176);
+  // Shift simulated world pose to bottom-right (+18°, -7°) while inside module
+  simCtrl.setSimulatedAngles(radians(18), radians(-7), clock + 33);
+  simCtrl.enterHubSpace();
+  assert.ok(Math.abs(degrees(simCtrl.yaw) - 18) < 0.5);
+  assert.ok(Math.abs(degrees(simCtrl.pitch) + 7) < 0.5);
+  simCtrl.stop();
+
+  // 3. Gyroscope fallback path: tracks continuous world angle across module center & hub restore
+  const gyros = [];
+  const gyroCtrl = new GazeAimController({
+    env: {
+      Gyroscope: class extends FakeSensor {
+        constructor(opts) {
+          super(opts);
+          gyros.push(this);
+        }
+      },
+    },
+    width: 480,
+    height: 352,
+    now: () => clock,
+    scheduleFrame: () => ({ id: 1 }),
+    cancelFrame: () => {},
+    createCanvas: () => ctx,
+  });
+  gyroCtrl.start();
+  const gyro = gyros[0];
+  gyro.hasReading = true;
+  gyro.emit('reading');
+  gyroCtrl.enterHubSpace();
+  // Turn left & up on hub: gy > 0 decreases yaw (left), gx > 0 increases pitch (up)
+  gyro.y = 4.0;
+  gyro.x = 2.0;
+  for (let i = 0; i < 2; i += 1) {
+    clock += 40;
+    gyro.emit('reading');
+  }
+  assert.ok(gyroCtrl.yaw < -0.25 && gyroCtrl.pitch > 0.10);
+  gyroCtrl.saveHubAnchor();
+  gyroCtrl.enterModuleCenter();
+  assert.equal(gyroCtrl.yaw, 0);
+  assert.equal(gyroCtrl.pitch, 0);
+  // Rotate right & down inside module past center into original console's bottom-right
+  gyro.y = -6.0;
+  gyro.x = -3.0;
+  for (let i = 0; i < 3; i += 1) {
+    clock += 40;
+    gyro.emit('reading');
+  }
+  gyroCtrl.enterHubSpace();
+  assert.ok(gyroCtrl.yaw > 0.25, `gyro restored hub yaw should be right (>0.25), got ${gyroCtrl.yaw}`);
+  assert.ok(gyroCtrl.pitch < -0.10, `gyro restored hub pitch should be down (<-0.10), got ${gyroCtrl.pitch}`);
+  gyroCtrl.stop();
+});
+
