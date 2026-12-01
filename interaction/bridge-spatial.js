@@ -13,7 +13,8 @@ export const BRIDGE_CONFIG = Object.freeze({
   transitionMs: 260,
   expandMs: 260,
   collapseMs: 240,
-  dwellMs: 800,
+  dwellMs: 1100,
+  transitionDelayMs: 500,
 });
 
 const ZONE_META = Object.freeze({

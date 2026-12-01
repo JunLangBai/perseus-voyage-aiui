@@ -3,7 +3,7 @@
 // and the browser preview so the Canvas gaze reticle aligns pixel-for-pixel with every button.
 
 import * as Game from '../game/engine.js';
-import { PLANETS } from '../game/content.js';
+import { PLANETS, TUTORIAL_SLIDES } from '../game/content.js';
 import { isBridgeHub, isBridgeZone } from '../interaction/bridge-spatial.js';
 import { buildStarfieldModel, normalizeSectorIndex } from '../interaction/starfield.js';
 
@@ -20,6 +20,7 @@ export const LAYOUT_METRICS = Object.freeze({
   screenPadBottom: 4,
   headHeight: 26,
   bottomActionHeight: 42,
+  tutorialModeRowHeight: 44,
   gap: 8,
   smallGap: 6,
 });
@@ -39,7 +40,7 @@ export function screenChromeFlags(screen) {
   return {
     isBridgeHub: isHub,
     isBridge,
-    showTicker: !['boot', 'menu', 'opening', 'battle', 'result', 'starfield', 'bridge-hub'].includes(screen),
+    showTicker: !['boot', 'menu', 'tutorial', 'voice-commands', 'opening', 'battle', 'result', 'starfield', 'bridge-hub'].includes(screen),
     showBridgeTabs: false,
     showResources: isBridge,
     showControlBar: screen !== 'boot' && screen !== 'battle',
@@ -137,25 +138,56 @@ export function buildGazeTargets(screen, game, ui = {}, viewportInput = DEFAULT_
 
   if (screen === 'menu') {
     const hasReset = game ? Boolean(game.started) : Boolean(ui.menuStarted);
-    const headerH = 96;
-    const rowH = 44;
-    const rowGap = 8;
-    const startY = vp.y + M.screenPadTop + headerH + 8;
+    const headerH = 82;
+    const rowH = 40;
+    const rowGap = 6;
+    const startY = vp.y + M.screenPadTop + headerH + 6;
     const row0 = splitRow(vp.x, startY, vp.width, rowH, [1, 1], 8);
     const row1 = splitRow(vp.x, startY + (rowH + rowGap), vp.width, rowH, [1, 1], 8);
-    const row2Y = startY + (rowH + rowGap) * 2;
+    const row2 = splitRow(vp.x, startY + (rowH + rowGap) * 2, vp.width, rowH, [1, 1], 8);
+    const row3Y = startY + (rowH + rowGap) * 3;
 
     add('menu-continue', row0[0], game?.started ? '继续远征' : '选择初始殖民地');
     add('menu-control-toggle', row0[1], ui.menuControlLabel || '操控模式');
     add('menu-tts-toggle', row1[0], ui.menuTtsLabel || '语音播报');
-    add('menu-colony-upkeep', row1[1], ui.menuUpkeepLabel || '殖民地维持');
+    add('menu-voice-commands', row1[1], '语音指令列表');
+    add('menu-colony-upkeep', row2[0], ui.menuUpkeepLabel || '殖民地维持');
+    add('menu-tutorial', row2[1], '新手教程');
     if (hasReset) {
-      const row2 = splitRow(vp.x, row2Y, vp.width, rowH, [1, 1], 8);
-      add('menu-reset', row2[0], ui.resetArmed ? '再次确认新远征' : '开始新远征');
-      add('menu-exit', row2[1], '退出游戏');
+      const row3 = splitRow(vp.x, row3Y, vp.width, rowH, [1, 1], 8);
+      add('menu-reset', row3[0], ui.resetArmed ? '再次确认新远征' : '开始新远征');
+      add('menu-exit', row3[1], '退出游戏');
     } else {
-      add('menu-exit', { x: vp.x, y: row2Y, width: vp.width, height: rowH }, '退出游戏');
+      add('menu-exit', { x: vp.x, y: row3Y, width: vp.width, height: rowH }, '退出游戏');
     }
+    return targets;
+  }
+
+  if (screen === 'tutorial') {
+    const tutorialBottomY = vp.y + vp.height - M.screenPadBottom - M.bottomActionHeight;
+    const pair = splitRow(vp.x, tutorialBottomY, vp.width, M.bottomActionHeight, [1, 1], 8);
+    const rawIdx = Number(ui.tutorialIndex) || 0;
+    const clampedIdx = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Math.floor(rawIdx)));
+    const slide = TUTORIAL_SLIDES[clampedIdx] || TUTORIAL_SLIDES[0];
+    const isControlSlide = slide?.id === 'controls';
+    const isLast = clampedIdx >= TUTORIAL_SLIDES.length - 1;
+    if (isControlSlide) {
+      const modeRowY = tutorialBottomY - M.smallGap - M.tutorialModeRowHeight;
+      const modePair = splitRow(vp.x, modeRowY, vp.width, M.tutorialModeRowHeight, [1, 1], 8);
+      add('tutorial-mode-temple', modePair[0], '选择镜腿操控（默认）');
+      add('tutorial-mode-gaze', modePair[1], '选择视线控制');
+    }
+    add('tutorial-skip', pair[0], '全部跳过');
+    add('tutorial-next', pair[1], isLast ? (ui.tutorialFromMenu ? '完成教程' : '开始远征') : '下一张');
+    return targets;
+  }
+
+  if (screen === 'voice-commands') {
+    const voiceBottomY = vp.y + vp.height - M.screenPadBottom - M.bottomActionHeight;
+    const triple = splitRow(vp.x, voiceBottomY, vp.width, M.bottomActionHeight, [10, 12, 10], 8);
+    add('voice-help-prev', triple[0], '上一页');
+    add('voice-help-back', triple[1], '返回系统菜单');
+    add('voice-help-next', triple[2], '下一页');
     return targets;
   }
 
@@ -351,6 +383,7 @@ export function buildGazeTargets(screen, game, ui = {}, viewportInput = DEFAULT_
         `trade-offer-${offer.id}`,
         { x: vp.x, y: listStartY + index * (rowH + rowGap), width: vp.width, height: rowH },
         `交换 ${offer.name}`,
+        { repeatable: true },
       );
     });
     add('trade-back', { x: vp.x, y: bottomY, width: vp.width, height: M.bottomActionHeight }, '返回右舷舰队');

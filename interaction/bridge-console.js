@@ -28,6 +28,7 @@ export const CONSOLE_CONFIG = Object.freeze({
   confirmFrameMs: 60,
   expandMs: BRIDGE_CONFIG.expandMs,
   collapseMs: BRIDGE_CONFIG.collapseMs,
+  transitionDelayMs: BRIDGE_CONFIG.transitionDelayMs,
   yawGain: 1.12,
   pitchGain: 1.08,
   maxYawRad: degToRad(25),
@@ -38,6 +39,8 @@ export const CONSOLE_CONFIG = Object.freeze({
   unlockAngleRad: degToRad(2.2),
   hitPaddingPx: 6,
 });
+
+const GAZE_DWELL_BADGE = `[视线 · ${(CONSOLE_CONFIG.dwellMs / 1000).toFixed(1)}s]`;
 
 // Precomputed monochrome-green & merged occlusion-glass color tables (zero per-frame rgba() string allocations).
 const GREEN_RGBA = Object.freeze(
@@ -1634,7 +1637,7 @@ function drawCockpitHeadingTape(ctx, width, camYaw, vm, alpha, dashState) {
   ctx.fillText(compact ? 'PERSEUS' : 'PERSEUS // 舰桥', 6, 11);
 
   ctx.textAlign = 'right';
-  ctx.fillText(vm.isGazeControl ? '[视线 · 0.8s]' : '[镜腿 · 滑选]', width - 6, 11);
+  ctx.fillText(vm.isGazeControl ? GAZE_DWELL_BADGE : '[镜腿 · 滑选]', width - 6, 11);
 
   // Combine wing accent brackets + tape baseline + minor ticks into 1 single stroke!
   const yawDeg = (camYaw * 180) / Math.PI;
@@ -2063,11 +2066,15 @@ export class BridgeConsoleController {
     this.confirmFrameMs = Number(callbacks.confirmFrameMs) || CONSOLE_CONFIG.confirmFrameMs;
     this.expandMs = Number(callbacks.expandMs) || CONSOLE_CONFIG.expandMs;
     this.collapseMs = Number(callbacks.collapseMs) || CONSOLE_CONFIG.collapseMs;
+    this.transitionDelayMs = callbacks.transitionDelayMs !== undefined
+      ? Math.max(0, Number(callbacks.transitionDelayMs) || 0)
+      : CONSOLE_CONFIG.transitionDelayMs;
 
     this.active = false;
     this.isGazeMode = true;
     this.context = null;
     this.frameHandle = null;
+    this.frameScheduledDelayMs = 0;
 
     this.camYaw = 0;
     this.camPitch = 0;
@@ -2078,6 +2085,8 @@ export class BridgeConsoleController {
     this.focusSince = 0;
     this.latchedId = '';
     this.blockedPose = null;
+    this.transitionBlockedUntil = 0;
+    this._pendingTransitionDelayMs = 0;
     this.dwellProgress = 0;
 
     this.transition = null; // { kind: 'expand'|'collapse', targetId, startedAt, durationMs, onDone, renderedOnce }
@@ -2111,6 +2120,9 @@ export class BridgeConsoleController {
     const initialTargetId = options.initialFocusId || '';
     const collapseFromZone = options.collapseFromZone || '';
     const collapseSlot = collapseFromZone ? getSlotByZone(collapseFromZone) : null;
+    const transitionDelayMs = options.transitionDelayMs !== undefined
+      ? Math.max(0, Number(options.transitionDelayMs) || 0)
+      : this.transitionDelayMs;
 
     if (this.isGazeMode) {
       const startYaw = clamp((Number(options.initialYaw) || 0) * CONSOLE_CONFIG.yawGain, -CONSOLE_CONFIG.maxYawRad, CONSOLE_CONFIG.maxYawRad);
@@ -2120,7 +2132,13 @@ export class BridgeConsoleController {
       this.targetYaw = startYaw;
       this.targetPitch = startPitch;
       this.focusedId = '';
-      this.requireMove();
+      if (collapseSlot) {
+        this.blockedPose = null;
+        this.transitionBlockedUntil = 0;
+        this._pendingTransitionDelayMs = 0;
+      } else {
+        this.beginTransitionDelay(transitionDelayMs, this.now());
+      }
     } else {
       const focusSlot = getSlotById(initialTargetId) || collapseSlot || getSlotById('bridge-hub-center');
       this.focusedId = focusSlot ? focusSlot.id : 'bridge-hub-center';
@@ -2129,6 +2147,8 @@ export class BridgeConsoleController {
       this.targetYaw = this.camYaw;
       this.targetPitch = this.camPitch;
       this.blockedPose = null;
+      this.transitionBlockedUntil = 0;
+      this._pendingTransitionDelayMs = 0;
     }
 
     if (collapseSlot) {
@@ -2139,6 +2159,7 @@ export class BridgeConsoleController {
         durationMs: this.collapseMs,
         onDone: null,
         renderedOnce: false,
+        postDelayMs: transitionDelayMs,
       };
     }
 
@@ -2151,11 +2172,15 @@ export class BridgeConsoleController {
       this.cancelFrame(this.frameHandle);
       this.frameHandle = null;
     }
+    this.frameScheduledDelayMs = 0;
     if (!options.skipClear) {
       this.clearCanvas();
     }
     this.context = null;
     this.transition = null;
+    this.blockedPose = null;
+    this.transitionBlockedUntil = 0;
+    this._pendingTransitionDelayMs = 0;
     this.dwellProgress = 0;
     this.lastRenderKey = '';
   }
@@ -2173,16 +2198,38 @@ export class BridgeConsoleController {
 
   markDirty() {
     this.dirty = true;
-    if (this.active && !this.frameHandle) {
+    if (this.active && (!this.frameHandle || this.frameScheduledDelayMs > CONSOLE_CONFIG.frameIntervalMs)) {
       this.queueNextFrame(CONSOLE_CONFIG.frameIntervalMs);
     }
   }
 
   requireMove() {
     this.blockedPose = [this.camYaw, this.camPitch];
+    this.transitionBlockedUntil = 0;
+    this._pendingTransitionDelayMs = 0;
     this.latchedId = '';
     this.focusSince = 0;
     this.dwellProgress = 0;
+  }
+
+  beginTransitionDelay(delayMs = this.transitionDelayMs, now = this.now()) {
+    const waitMs = Math.max(0, Number(delayMs) || 0);
+    this.blockedPose = null;
+    this.latchedId = '';
+    this.focusSince = 0;
+    this.dwellProgress = 0;
+    if (this.focusedId) {
+      this.focusedId = '';
+      this.callbacks.onFocusChange?.('', null);
+    }
+    if (waitMs > 0) {
+      this.transitionBlockedUntil = now + waitMs;
+      this._pendingTransitionDelayMs = this.context ? 0 : waitMs;
+    } else {
+      this.transitionBlockedUntil = 0;
+      this._pendingTransitionDelayMs = 0;
+    }
+    this.dirty = true;
   }
 
   setGazeAngles(rawYawRad, rawPitchRad) {
@@ -2198,7 +2245,7 @@ export class BridgeConsoleController {
     this.targetYaw = nextYaw;
     this.targetPitch = nextPitch;
     this.dirty = true;
-    if (!this.frameHandle) {
+    if (!this.frameHandle || this.frameScheduledDelayMs > CONSOLE_CONFIG.frameIntervalMs) {
       this.queueNextFrame(CONSOLE_CONFIG.mountRetryMs);
     }
   }
@@ -2211,7 +2258,7 @@ export class BridgeConsoleController {
     this.targetYaw = slot.aimYaw;
     this.targetPitch = slot.aimPitch;
     this.dirty = true;
-    if (!this.frameHandle) {
+    if (!this.frameHandle || this.frameScheduledDelayMs > CONSOLE_CONFIG.frameIntervalMs) {
       this.queueNextFrame(CONSOLE_CONFIG.mountRetryMs);
     }
   }
@@ -2252,7 +2299,7 @@ export class BridgeConsoleController {
       renderedOnce: false,
     };
     this.dirty = true;
-    if (!this.frameHandle) {
+    if (!this.frameHandle || this.frameScheduledDelayMs > CONSOLE_CONFIG.frameIntervalMs) {
       this.queueNextFrame(CONSOLE_CONFIG.transitionFrameIntervalMs);
     }
   }
@@ -2263,8 +2310,10 @@ export class BridgeConsoleController {
       this.cancelFrame(this.frameHandle);
       this.frameHandle = null;
     }
+    this.frameScheduledDelayMs = delayMs;
     this.frameHandle = this.scheduleFrame((ts) => {
       this.frameHandle = null;
+      this.frameScheduledDelayMs = 0;
       this.step(ts);
     }, delayMs);
   }
@@ -2289,9 +2338,13 @@ export class BridgeConsoleController {
       } catch {
         // Canvas node may not be mounted yet on the very first tick.
       }
-      // If a collapse transition was queued before canvas mount finished, align start time to first visible frame.
+      // If a collapse transition or entry delay was queued before canvas mount finished, align to first visible frame.
       if (this.context && this.transition && !this.transition.renderedOnce) {
         this.transition.startedAt = now;
+      }
+      if (this.context && !this.transition && this._pendingTransitionDelayMs > 0) {
+        this.transitionBlockedUntil = now + this._pendingTransitionDelayMs;
+        this._pendingTransitionDelayMs = 0;
       }
     }
 
@@ -2330,7 +2383,7 @@ export class BridgeConsoleController {
         }
         transitionRender = null;
         if (this.isGazeMode) {
-          this.requireMove();
+          this.beginTransitionDelay(finished.postDelayMs ?? this.transitionDelayMs, now);
         }
         this.dirty = true;
       }
@@ -2339,7 +2392,14 @@ export class BridgeConsoleController {
     // 3. In Gaze mode (when not animating), evaluate tactical sight hit-test and dwell charging
     let dwellAnimating = false;
     let projectedForFrame = null;
+    let transitionLocked = false;
+    let isBlocked = false;
     if (this.isGazeMode && !this.transition) {
+      if (this.transitionBlockedUntil > 0 && now >= this.transitionBlockedUntil) {
+        this.transitionBlockedUntil = 0;
+      }
+      transitionLocked = this.transitionBlockedUntil > 0 && now < this.transitionBlockedUntil;
+
       if (
         this.blockedPose
         && Math.hypot(this.camYaw - this.blockedPose[0], this.camPitch - this.blockedPose[1]) >= CONSOLE_CONFIG.unlockAngleRad
@@ -2347,8 +2407,9 @@ export class BridgeConsoleController {
         this.blockedPose = null;
       }
 
+      isBlocked = transitionLocked || Boolean(this.blockedPose);
       const projection = projectConsoleCards(this.camYaw, this.camPitch, this.width, this.height, this.focusedId);
-      const hit = !this.blockedPose
+      const hit = !isBlocked
         ? hitTestConsoleCards(projection.cards, projection.metrics.cx, projection.metrics.cy, CONSOLE_CONFIG.hitPaddingPx)
         : null;
       const nextId = hit ? hit.slot.id : '';
@@ -2404,7 +2465,7 @@ export class BridgeConsoleController {
       Math.round(this.camPitch * 360),
       this.focusedId,
       Math.round(this.dwellProgress * 28),
-      this.blockedPose ? 1 : 0,
+      isBlocked ? 1 : 0,
       this.isGazeMode ? 1 : 0,
       transitionRender ? `${transitionRender.kind}:${Math.round(transitionRender.progress * 40)}` : '',
       vm.totalOwned,
@@ -2416,7 +2477,7 @@ export class BridgeConsoleController {
     ].join('|');
 
     if (this.dirty || renderKey !== this.lastRenderKey || !this.context) {
-      this.renderFrame(transitionRender, vm, projectedForFrame);
+      this.renderFrame(transitionRender, vm, projectedForFrame, isBlocked);
       if (this.context) {
         if (this.transition) this.transition.renderedOnce = true;
         this.lastRenderKey = renderKey;
@@ -2424,25 +2485,33 @@ export class BridgeConsoleController {
       }
     }
 
-    // 5. Sleep at 0% CPU when completely idle; wake immediately on gaze/focus/dirty events.
-    const needNextFrame = !this.context
+    // 5. Sleep at 0% CPU when completely idle; wake cleanly on gaze/focus/dirty or when the 0.5s transition delay expires.
+    const needContinuousFrame = !this.context
       || Boolean(this.transition)
       || cameraMoving
       || dwellAnimating;
-    if (this.active && needNextFrame) {
-      const targetInterval = !this.context
-        ? CONSOLE_CONFIG.mountRetryMs
-        : this.transition
-          ? CONSOLE_CONFIG.transitionFrameIntervalMs
-          : CONSOLE_CONFIG.frameIntervalMs;
-      const elapsed = Math.max(0, this.now() - frameStart);
-      this.queueNextFrame(Math.max(8, targetInterval - elapsed));
+    if (this.active) {
+      if (needContinuousFrame) {
+        const targetInterval = !this.context
+          ? CONSOLE_CONFIG.mountRetryMs
+          : this.transition
+            ? CONSOLE_CONFIG.transitionFrameIntervalMs
+            : CONSOLE_CONFIG.frameIntervalMs;
+        const elapsed = Math.max(0, this.now() - frameStart);
+        this.queueNextFrame(Math.max(8, targetInterval - elapsed));
+      } else if (transitionLocked) {
+        const remaining = Math.max(8, Math.ceil(this.transitionBlockedUntil - now));
+        this.queueNextFrame(remaining);
+      }
     }
   }
 
-  renderFrame(transitionRender = null, vmInput = null, projection = null) {
+  renderFrame(transitionRender = null, vmInput = null, projection = null, blockedOverride = null) {
     if (!this.context) return;
     const vm = vmInput || this.callbacks.getViewModel?.() || {};
+    const blocked = blockedOverride !== null
+      ? Boolean(blockedOverride)
+      : (Boolean(this.blockedPose) || (this.transitionBlockedUntil > 0 && this.now() < this.transitionBlockedUntil));
     drawBridgeConsole(this.context, {
       width: this.width,
       height: this.height,
@@ -2451,7 +2520,7 @@ export class BridgeConsoleController {
       focusedId: this.focusedId,
       dwellProgress: this.dwellProgress,
       showCrosshair: this.isGazeMode,
-      blocked: Boolean(this.blockedPose),
+      blocked,
       isTemple: !this.isGazeMode,
       viewModel: vm,
       contentMap: this.getCachedContentMap(vm),

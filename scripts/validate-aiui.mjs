@@ -41,6 +41,13 @@ const requiredFiles = [
   'assets/icons/iso-planet-unowned.png',
   'assets/icons/iso-planet-ring.png',
   'assets/icons/iso-planet-prism.png',
+  'assets/tutorial/slide-01.png',
+  'assets/tutorial/slide-02.png',
+  'assets/tutorial/slide-03.png',
+  'assets/tutorial/slide-04.png',
+  'assets/tutorial/slide-05.png',
+  'assets/tutorial/slide-06.png',
+  'assets/tutorial/slide-07.png',
 ];
 const allowedTags = new Set([
   'page',
@@ -208,6 +215,7 @@ for (const handler of [
   'scheduleSingleTap',
   'applyTempleIntent',
   'toggleControlMode',
+  'selectControlMode',
   'selectStarfieldSector',
   'goBridgeConsole',
   'expandBridgeZone',
@@ -215,6 +223,11 @@ for (const handler of [
   'handleConsoleConfirm',
   'handleGazeFocusChange',
   'handleGazeConfirm',
+  'openTutorial',
+  'nextTutorialSlide',
+  'skipTutorial',
+  'goVoiceCommands',
+  'stepVoiceCommandPage',
 ]) {
   if (!new RegExp(`\\n  ${handler}\\(`).test(setupMatch?.[1] || '')) {
     fail(`missing handler: ${handler}`);

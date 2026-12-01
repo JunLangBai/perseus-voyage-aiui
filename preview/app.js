@@ -7,8 +7,10 @@ import {
   formatBattleResultTts,
   formatExpeditionDepartureTts,
   PLANETS,
+  TUTORIAL_SLIDES,
+  VOICE_COMMAND_PAGES,
 } from '../game/content.js';
-import { VoiceTtsController } from '../interaction/voice-tts.js';
+import { TUTORIAL_TTS_RATE, VoiceTtsController } from '../interaction/voice-tts.js';
 import { parseVoiceCommand, VoiceListenController } from '../interaction/voice-commands.js';
 import {
   clearPendingTap,
@@ -20,12 +22,12 @@ import {
   templeIntent,
 } from '../interaction/temple.js';
 import {
+  BRIDGE_CONFIG,
   BRIDGE_HUB_SCREEN,
   degToRad,
   isBridgeHub,
   isBridgeZone,
   normalizeBridgeZone,
-  radToDeg,
 } from '../interaction/bridge-spatial.js';
 import {
   BridgeConsoleController,
@@ -177,6 +179,9 @@ class GlassesPreview {
       gazeFallback: false,
       gazeFocusId: '',
       gazeFocusLabel: '',
+      tutorialIndex: 0,
+      tutorialFromMenu: false,
+      voiceCommandPageIndex: 0,
     };
 
     this.resumeScreen = BRIDGE_HUB_SCREEN;
@@ -310,6 +315,9 @@ class GlassesPreview {
     elements.app.addEventListener('pointermove', (event) => this.handlePointerMove(event));
     elements.app.addEventListener('click', (event) => this.handleViewportTap(event));
     elements.sim.addEventListener('click', (event) => this.handleGlassesSimClick(event));
+    window.addEventListener('pointerdown', () => {
+      this.tts?.retryPendingAutoplay?.();
+    }, { passive: true });
     elements.simYaw?.addEventListener('input', () => {
       this.simYawDeg = Number(elements.simYaw.value) || 0;
       this.syncSliders();
@@ -335,10 +343,16 @@ class GlassesPreview {
     this.syncSliders();
     this.render();
     this.bootTimer = setTimeout(() => {
-      this.ui.screen = 'menu';
-      this.ui.transitionClass = 'slide-in-right';
+      const params = new URLSearchParams(window.location.search);
+      const skipTutorialParam = params.get('skipTutorial') === '1';
       this.syncControlModeRuntime();
-      this.render();
+      if (!skipTutorialParam && !this.game.started && !this.game.tutorialCompleted) {
+        this.openTutorial(false);
+      } else {
+        this.ui.screen = 'menu';
+        this.ui.transitionClass = 'slide-in-right';
+        this.render();
+      }
     }, 350);
     this.clockTimer = setInterval(() => this.tick(), 1000);
     this.autosaveTimer = setInterval(() => {
@@ -375,22 +389,15 @@ class GlassesPreview {
 
   notifyGazeTransition(nextScreen = this.ui.screen, prevScreen = this.ui.screen) {
     if (this.gaze.active) {
-      if (nextScreen !== prevScreen) {
-        if (prevScreen === BRIDGE_HUB_SCREEN && nextScreen !== BRIDGE_HUB_SCREEN) {
-          this.gaze.saveHubAnchor();
-        }
-        if (nextScreen === BRIDGE_HUB_SCREEN) {
-          this.gaze.enterHubSpace();
-          this.simYawDeg = Math.max(-24, Math.min(24, Math.round(radToDeg(this.gaze.worldYaw))));
-          this.simPitchDeg = Math.max(-16, Math.min(16, Math.round(radToDeg(this.gaze.worldPitch))));
-          this.syncSliders();
-        } else if (nextScreen !== 'boot' && nextScreen !== 'battle') {
-          this.gaze.enterModuleCenter();
-        } else {
-          this.gaze.requireMove();
-        }
-      } else {
-        this.gaze.requireMove();
+      const fromHub = prevScreen === BRIDGE_HUB_SCREEN;
+      const toHub = nextScreen === BRIDGE_HUB_SCREEN;
+      this.gaze.beginTransitionDelay(this.gaze.transitionDelayMs, {
+        snapCursor: fromHub,
+      });
+      if (toHub) {
+        this.gaze.clearCanvas();
+      } else if (fromHub && nextScreen !== 'boot' && nextScreen !== 'battle') {
+        this.gaze.wake();
       }
     }
     this.ui.gazeFocusId = '';
@@ -542,9 +549,10 @@ class GlassesPreview {
     // Strict mode separation: in active gaze mode, direct mouse clicks are blocked
     // so the preview accurately demonstrates pure dwell confirmation.
     if (this.isGazeControlActive()) {
+      const consoleDwellSec = (BRIDGE_CONFIG.dwellMs / 1000).toFixed(1);
       this.showToast(
         this.ui.screen === BRIDGE_HUB_SCREEN
-          ? '当前为视线模式：移动指针环视星盘、翼台与顶舱入口，停留 0.8 秒自动展开。'
+          ? `当前为视线模式：移动指针环视星盘、翼台与顶舱入口，停留 ${consoleDwellSec} 秒自动展开。`
           : '当前为视线控制模式：将指针移至按钮停留一圈确认（或点击下方切换镜腿）。',
       );
       return;
@@ -568,7 +576,13 @@ class GlassesPreview {
     if (action === 'continue') this.continueFromMenu();
     if (action === 'toggle-control') this.toggleControlMode();
     if (action === 'cycle-tts') this.cycleTtsMode();
+    if (action === 'go-voice-commands') this.goVoiceCommands();
     if (action === 'toggle-upkeep') this.toggleColonyUpkeep();
+    if (action === 'open-tutorial') this.openTutorial(true);
+    if (action === 'tutorial-select-mode') this.selectControlMode(actionEl.dataset.mode);
+    if (action === 'tutorial-skip') this.skipTutorial();
+    if (action === 'tutorial-next') this.nextTutorialSlide();
+    if (action === 'voice-help-step') this.stepVoiceCommandPage(Number(actionEl.dataset.delta));
     if (action === 'reset') this.requestReset();
     if (action === 'exit') this.requestExit();
     if (action === 'start-colony') this.startColony(actionEl.dataset.planetId);
@@ -662,6 +676,11 @@ class GlassesPreview {
     if (screen === 'planet') return `planet:${this.ui.selectedPlanetId || ''}`;
     if (screen === 'mail-detail') return `mail-detail:${this.ui.activeEventId || ''}`;
     if (screen === 'starfield') return `starfield:${normalizeSectorIndex(this.ui.starfieldSector)}`;
+    if (screen === 'tutorial') {
+      const idx = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Math.floor(Number(this.ui.tutorialIndex) || 0)));
+      const slide = TUTORIAL_SLIDES[idx] || TUTORIAL_SLIDES[0];
+      return `tutorial:${slide?.id === 'controls' ? 'controls' : 'slide'}`;
+    }
     return screen || 'boot';
   }
 
@@ -669,8 +688,14 @@ class GlassesPreview {
     return {
       continueFromMenu: () => this.continueFromMenu(),
       toggleControlMode: () => this.toggleControlMode(),
+      selectControlMode: ({ mode } = {}) => this.selectControlMode(mode),
       cycleTtsMode: () => this.cycleTtsMode(),
+      goVoiceCommands: () => this.goVoiceCommands(),
       toggleColonyUpkeep: () => this.toggleColonyUpkeep(),
+      openTutorial: ({ fromMenu } = {}) => this.openTutorial(Boolean(fromMenu)),
+      skipTutorial: () => this.skipTutorial(),
+      nextTutorialSlide: () => this.nextTutorialSlide(),
+      stepVoiceCommandPage: ({ delta }) => this.stepVoiceCommandPage(delta),
       requestReset: () => this.requestReset(),
       requestExit: () => this.requestExit(),
       startColony: ({ planetId }) => this.startColony(planetId),
@@ -877,7 +902,7 @@ class GlassesPreview {
 
   setScreen(screen, direction = 'forward') {
     const prevScreen = this.ui.screen;
-    if (screen !== 'mail-detail') this.tts.stopLongPlayback();
+    if (screen !== 'mail-detail' && screen !== 'tutorial') this.tts.stopLongPlayback();
     if (screen !== 'travel' && screen !== 'battle') this.cutscene.stop();
     if (screen !== BRIDGE_HUB_SCREEN) this.bridgeConsole.stop({ skipClear: true });
     if ((isBridgeHub(screen) || isBridgeZone(screen)) && this.autoHarvest(Date.now()).ok) this.persist();
@@ -918,18 +943,121 @@ class GlassesPreview {
     this.setScreen('menu', 'back');
   }
 
-  toggleControlMode() {
+  speakTutorialSlide(index = this.ui.tutorialIndex) {
+    const clamped = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Math.floor(Number(index) || 0)));
+    const slide = TUTORIAL_SLIDES[clamped];
+    if (!slide || !slide.ttsText) return;
+    this.tts.stopLongPlayback();
+    if (this.game?.settings?.ttsMode === 'off') return;
+    this.tts.speakInterruptible(slide.ttsText, {
+      voice: slide.voice,
+      rate: TUTORIAL_TTS_RATE,
+      manual: true,
+    });
+  }
+
+  openTutorial(fromMenu = false) {
+    this.ui.tutorialIndex = 0;
+    this.ui.tutorialFromMenu = Boolean(fromMenu);
+    this.focusTargetId = 'tutorial-next';
+    this.lastFocusContextKey = '';
+    this.setScreen('tutorial', 'forward');
+    this.speakTutorialSlide(0);
+  }
+
+  nextTutorialSlide() {
+    const current = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Number(this.ui.tutorialIndex) || 0));
+    if (current >= TUTORIAL_SLIDES.length - 1) {
+      this.finishTutorial({ skipped: false });
+      return;
+    }
+    this.ui.tutorialIndex = current + 1;
+    this.ui.transitionClass = 'slide-in-right';
+    this.render();
+    this.speakTutorialSlide(this.ui.tutorialIndex);
+  }
+
+  prevTutorialSlide() {
+    const current = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Number(this.ui.tutorialIndex) || 0));
+    if (current <= 0) return;
+    this.ui.tutorialIndex = current - 1;
+    this.ui.transitionClass = 'slide-in-left';
+    this.render();
+    this.speakTutorialSlide(this.ui.tutorialIndex);
+  }
+
+  skipTutorial() {
+    this.finishTutorial({ skipped: true });
+  }
+
+  finishTutorial({ skipped = false } = {}) {
+    this.tts.stopLongPlayback();
+    const fromMenu = Boolean(this.ui.tutorialFromMenu);
+    this.ui.tutorialFromMenu = false;
+    if (!this.game.tutorialCompleted) {
+      this.game = Game.setTutorialCompleted(this.game, true);
+      this.persist();
+    }
+    if (fromMenu) {
+      this.setScreen('menu', 'back');
+      if (skipped) this.showToast('已跳过新手教程。');
+      return;
+    }
+    if (!this.game.started) {
+      this.setScreen('opening', 'forward');
+      this.showToast(skipped ? '已跳过教程，请选择第一颗殖民地。' : '教程完成，请选择第一颗殖民地。');
+      return;
+    }
+    this.goBridgeConsole();
+  }
+
+  goVoiceCommands() {
+    this.ui.voiceCommandPageIndex = 0;
+    this.focusTargetId = 'voice-help-next';
+    this.lastFocusContextKey = '';
+    this.setScreen('voice-commands', 'forward');
+  }
+
+  stepVoiceCommandPage(delta = 1) {
+    const total = VOICE_COMMAND_PAGES.length;
+    const step = Number(delta) < 0 ? -1 : 1;
+    this.ui.voiceCommandPageIndex = (((Number(this.ui.voiceCommandPageIndex) || 0) + step) % total + total) % total;
+    this.ui.transitionClass = step < 0 ? 'slide-in-left' : 'slide-in-right';
+    this.render();
+  }
+
+  selectControlMode(rawMode) {
     this.cancelPendingTempleTap();
-    const current = resolveControlMode(this.game);
-    const next = current === 'gaze' ? 'temple' : 'gaze';
-    this.game = Game.setControlMode(this.game, next);
+    const targetMode = rawMode === 'gaze' || rawMode === 'spatial' ? 'gaze' : 'temple';
+    const prevMode = resolveControlMode(this.game);
+    const onControlSlide = this.ui.screen === 'tutorial'
+      && (TUTORIAL_SLIDES[Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Math.floor(Number(this.ui.tutorialIndex) || 0)))]?.id === 'controls');
+    this.game = Game.setControlMode(this.game, targetMode);
     this.persist();
+    if (targetMode === 'temple' && onControlSlide) {
+      this.focusTargetId = 'tutorial-next';
+    }
     this.syncControlModeRuntime();
     this.render();
     this.syncBridgeConsoleRuntime(this.latestVm, true);
-    this.showToast(next === 'gaze'
-      ? '已切换为视线控制：注视全息台 0.8 秒展开。'
+    const consoleDwellSec = (BRIDGE_CONFIG.dwellMs / 1000).toFixed(1);
+    if (onControlSlide) {
+      this.showToast(targetMode === 'gaze'
+        ? (prevMode === 'gaze'
+          ? '当前已为视线控制（语音指令随时可用），注视「下一张」继续。'
+          : '已选定视线控制（语音指令随时可用），转头瞄准「下一张」继续。')
+        : '已选定镜腿操控（语音指令随时可用），可继续下一张。');
+      return;
+    }
+    this.showToast(targetMode === 'gaze'
+      ? `已切换为视线控制：注视全息台 ${consoleDwellSec} 秒展开。`
       : '已切换为镜腿操控：镜腿上下滑与单击操作。');
+  }
+
+  toggleControlMode() {
+    const current = resolveControlMode(this.game);
+    const next = current === 'gaze' ? 'temple' : 'gaze';
+    this.selectControlMode(next);
   }
 
   cycleTtsMode() {
@@ -1017,7 +1145,7 @@ class GlassesPreview {
   selectStarfieldSector(sector) {
     const next = normalizeSectorIndex(sector);
     if (next === this.ui.starfieldSector && this.ui.screen === 'starfield') return;
-    this.notifyGazeTransition();
+    this.notifyGazeTransition('starfield', this.ui.screen);
     this.focusTargetId = '';
     this.lastFocusContextKey = '';
     this.ui.starfieldSector = next;
@@ -1127,10 +1255,11 @@ class GlassesPreview {
     const next = Game.adjustExpeditionInvestment(this.ui.investment, delta, max);
     if (next === this.ui.investment) {
       this.showToast(delta < 0 ? '已达到最低投入。' : '已达到可用舰船上限。');
-      return;
+      return false;
     }
     this.ui.investment = next;
     this.render();
+    return true;
   }
 
   confirmExpedition() {
@@ -1258,12 +1387,13 @@ class GlassesPreview {
     const result = Game.tradeResources(this.game, offerId);
     if (!result.ok) {
       this.showToast(result.message);
-      return;
+      return false;
     }
     this.game = result.state;
     this.persist();
     this.render();
     this.showToast(result.message);
+    return true;
   }
 
   buildFleet(options = {}) {
@@ -1314,11 +1444,10 @@ class GlassesPreview {
       return;
     }
     Game.resetSavedState(this.storage);
-    this.game = Game.createDefaultState(Date.now());
+    this.game = Game.setTutorialCompleted(Game.createDefaultState(Date.now()), true);
     this.ui.selectedResult = null;
     this.ui.resetArmed = false;
     this.resumeScreen = 'opening';
-    this.gaze.resetHubAnchor();
     this.setScreen('opening', 'forward');
     this.syncControlModeRuntime();
     this.showToast('存档已重置。');
@@ -1333,6 +1462,14 @@ class GlassesPreview {
     const screen = this.ui.screen;
     if (screen === 'boot' || screen === 'menu' || screen === 'battle') return;
     this.tts.stopLongPlayback();
+    if (screen === 'tutorial') {
+      this.skipTutorial();
+      return;
+    }
+    if (screen === 'voice-commands') {
+      this.setScreen('menu', 'back');
+      return;
+    }
     if (screen === 'mail-detail') {
       this.ui.activeEventId = '';
       this.setScreen('mail', 'back');
@@ -1379,6 +1516,20 @@ class GlassesPreview {
       activeEvent: this.game.pendingEvents.find((item) => item.id === this.ui.activeEventId) || null,
     });
     if (!cmd || cmd.type === 'blocked-battle') return false;
+    if (cmd.type === 'tutorial-skip') {
+      if (this.ui.screen === 'tutorial') { this.skipTutorial(); return true; }
+      return false;
+    }
+    if (cmd.type === 'page-next') {
+      if (this.ui.screen === 'tutorial') { this.nextTutorialSlide(); return true; }
+      if (this.ui.screen === 'voice-commands') { this.stepVoiceCommandPage(1); return true; }
+      return false;
+    }
+    if (cmd.type === 'page-prev') {
+      if (this.ui.screen === 'tutorial') { this.prevTutorialSlide(); return true; }
+      if (this.ui.screen === 'voice-commands') { this.stepVoiceCommandPage(-1); return true; }
+      return false;
+    }
     if (cmd.type === 'tts-stop') { this.tts.stopLongPlayback(); return true; }
     if (cmd.type === 'tts-read') { this.toggleReadActiveMail(); return true; }
     if (cmd.type === 'mail-option') { this.selectMailOption(cmd.optionIndex, { fromVoiceCommand: true }); return true; }
@@ -1396,7 +1547,11 @@ class GlassesPreview {
     if (cmd.type === 'nav-bridge') { this.goBridgeZone(cmd.zone); return true; }
     if (cmd.type === 'nav-trade') { this.goTrade(); return true; }
     if (cmd.type === 'nav-mail') { this.goMail(); return true; }
+    if (cmd.type === 'nav-voice-commands') { this.goVoiceCommands(); return true; }
+    if (cmd.type === 'nav-tutorial') { this.openTutorial(this.ui.screen === 'menu' || Boolean(this.game?.started)); return true; }
     if (cmd.type === 'nav-menu') { this.goMenu(); return true; }
+    if (cmd.type === 'set-control-mode') { this.selectControlMode(cmd.mode); return true; }
+    if (cmd.type === 'toggle-control-mode') { this.toggleControlMode(); return true; }
     if (cmd.type === 'recenter') { this.recenterSpatial(); return true; }
     if (cmd.type === 'back') { this.goBack(); return true; }
     return false;
@@ -1714,7 +1869,7 @@ class GlassesPreview {
     }
 
     const screen = this.ui.screen;
-    const subKey = `${screen}:${this.ui.selectedPlanetId}:${this.ui.activeEventId}`;
+    const subKey = `${screen}:${this.ui.selectedPlanetId}:${this.ui.activeEventId}:${this.ui.tutorialIndex}:${this.ui.voiceCommandPageIndex}`;
     const shouldAnimate = this.mountedKind !== screen || this.mountedSubKey !== subKey;
     const animClass = shouldAnimate ? this.ui.transitionClass : '';
     this.mountedKind = screen;
@@ -1749,7 +1904,9 @@ class GlassesPreview {
             <button class="action-button menu-btn primary ${f('menu-continue')}" data-action="continue">${p('menu-continue')}${escapeHtml(vm.menuPrimaryLabel)}</button>
             <button class="action-button menu-btn quiet ${f('menu-control-toggle')}" data-action="toggle-control">${p('menu-control-toggle')}${escapeHtml(vm.menuControlLabel)}</button>
             <button class="action-button menu-btn quiet ${f('menu-tts-toggle')}" data-action="cycle-tts">${p('menu-tts-toggle')}${escapeHtml(vm.menuTtsLabel)}</button>
+            <button class="action-button menu-btn quiet ${f('menu-voice-commands')}" data-action="go-voice-commands">${p('menu-voice-commands')}语音指令列表</button>
             <button class="action-button menu-btn quiet ${f('menu-colony-upkeep')}" data-action="toggle-upkeep">${p('menu-colony-upkeep')}${escapeHtml(vm.menuUpkeepLabel)}</button>
+            <button class="action-button menu-btn quiet ${f('menu-tutorial')}" data-action="open-tutorial">${p('menu-tutorial')}新手教程</button>
           </div>
           ${vm.menuStarted ? `
             <div class="menu-actions-tail">
@@ -1759,6 +1916,52 @@ class GlassesPreview {
           ` : `
             <button class="action-button menu-exit-solo quiet ${f('menu-exit')}" data-action="exit">${p('menu-exit')}退出游戏</button>
           `}
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'tutorial' && vm.tutorialSlide) {
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="tutorial-stage" style="height: ${vm.tutorialStageHeight}px;">
+            <img class="tutorial-slide-img" src="${escapeHtml(vm.tutorialSlide.image)}" alt="${escapeHtml(vm.tutorialSlide.title)}" />
+          </div>
+          ${vm.tutorialIsControlSlide ? `
+            <div class="tutorial-mode-row">
+              <button class="action-button tutorial-mode-btn ${vm.controlMode === 'temple' ? 'primary selected' : 'quiet'} ${f('tutorial-mode-temple')}" data-action="tutorial-select-mode" data-mode="temple">${p('tutorial-mode-temple')}${escapeHtml(vm.tutorialTempleLabel)}</button>
+              <button class="action-button tutorial-mode-btn ${vm.controlMode === 'gaze' ? 'primary selected' : 'quiet'} ${f('tutorial-mode-gaze')}" data-action="tutorial-select-mode" data-mode="gaze">${p('tutorial-mode-gaze')}${escapeHtml(vm.tutorialGazeLabel)}</button>
+            </div>
+          ` : ''}
+          <div class="screen-bottom-actions dual">
+            <button class="action-button bottom-btn quiet ${f('tutorial-skip')}" data-action="tutorial-skip">${p('tutorial-skip')}全部跳过</button>
+            <button class="action-button bottom-btn primary ${f('tutorial-next')}" data-action="tutorial-next">${p('tutorial-next')}${escapeHtml(vm.tutorialNextLabel)}</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (screen === 'voice-commands' && vm.voiceCommandPage) {
+      elements.viewport.innerHTML = `
+        <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
+          <div class="screen-head">
+            <span class="screen-title">语音指令 · ${escapeHtml(vm.voiceCommandPage.title)}</span>
+            <span class="screen-kicker">${escapeHtml(vm.voiceCommandPage.kicker)}</span>
+          </div>
+          <div class="voice-help-list">
+            ${vm.voiceCommandPage.items.map((item) => `
+              <div class="voice-help-row">
+                <span class="voice-help-cmd">${escapeHtml(item.cmd)}</span>
+                <span class="voice-help-desc">${escapeHtml(item.desc)}</span>
+              </div>
+            `).join('')}
+          </div>
+          <div class="screen-bottom-actions triple">
+            <button class="action-button bottom-btn quiet ${f('voice-help-prev')}" data-action="voice-help-step" data-delta="-1">${p('voice-help-prev')}◄ 上一页</button>
+            <button class="action-button bottom-btn quiet ${f('voice-help-back')}" data-action="go-menu">${p('voice-help-back')}返回菜单</button>
+            <button class="action-button bottom-btn primary ${f('voice-help-next')}" data-action="voice-help-step" data-delta="1">${p('voice-help-next')}下一页 ►</button>
+          </div>
         </div>
       `;
       return;

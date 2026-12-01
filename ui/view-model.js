@@ -9,6 +9,8 @@ import {
   PLANETS,
   RESOURCE_LABELS,
   RESOURCE_SHORT_LABELS,
+  TUTORIAL_SLIDES,
+  VOICE_COMMAND_PAGES,
 } from '../game/content.js';
 import {
   BRIDGE_ZONES,
@@ -81,13 +83,15 @@ export function firstNextTarget(state) {
 }
 
 export function resolveControlMode(state) {
-  if (state?.settings?.controlMode === 'temple' || state?.settings?.spatialMode === 'temple') {
-    return 'temple';
+  const settings = state?.settings;
+  if (settings?.controlMode === 'gaze') return 'gaze';
+  if (settings?.controlMode === 'temple') return 'temple';
+  if (settings?.spatialMode === 'spatial') return 'gaze';
+  if (settings?.spatialMode === 'temple') return 'temple';
+  if (settings?.gazeControlEnabled !== undefined) {
+    return settings.gazeControlEnabled ? 'gaze' : 'temple';
   }
-  if (state?.settings?.gazeControlEnabled === false) {
-    return 'temple';
-  }
-  return 'gaze';
+  return 'temple';
 }
 
 export function planetModel(planet, state) {
@@ -396,11 +400,36 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
     };
   });
 
+  const tutorialTotal = TUTORIAL_SLIDES.length;
+  const tutorialIndex = clamp(Math.floor(Number(ui.tutorialIndex) || 0), 0, tutorialTotal - 1);
+  const tutorialSlide = TUTORIAL_SLIDES[tutorialIndex] || TUTORIAL_SLIDES[0];
+  const tutorialIsLast = tutorialIndex >= tutorialTotal - 1;
+  const tutorialIsControlSlide = tutorialSlide?.id === 'controls';
+  const tutorialFromMenu = Boolean(ui.tutorialFromMenu);
+  const tutorialNextLabel = tutorialIsLast
+    ? (tutorialFromMenu ? '完成教程' : '开始远征')
+    : `下一张 (${tutorialIndex + 1}/${tutorialTotal})`;
+  const tutorialTempleLabel = controlMode === 'temple' ? '● 镜腿操控 [当前]' : '○ 镜腿操控（默认）';
+  const tutorialGazeLabel = controlMode === 'gaze' ? '● 视线控制 [当前]' : '○ 视线控制';
+  const tutorialStageHeight = Math.max(
+    150,
+    frame.viewportRect.height
+      - LAYOUT_METRICS.screenPadTop
+      - LAYOUT_METRICS.screenPadBottom
+      - LAYOUT_METRICS.bottomActionHeight
+      - LAYOUT_METRICS.smallGap
+      - (tutorialIsControlSlide ? (LAYOUT_METRICS.tutorialModeRowHeight + LAYOUT_METRICS.smallGap) : 0),
+  );
+
   // Control Bar Text (strict mode separation)
   let controlPrefix = '镜腿';
   let controlHelp = isBridgeHub(screen)
     ? '上下滑选面板 · 单击展开 · 双击菜单'
-    : '上下滑选焦 · 单击确认 · 双击返回';
+    : screen === 'tutorial'
+      ? (tutorialIsControlSlide
+        ? '上下滑选方式 · 单击选定 · 双击跳过'
+        : '上下滑切焦 · 单击下一张 · 双击跳过')
+      : '上下滑选焦 · 单击确认 · 双击返回';
   let focusTargetLabel = focus?.target ? focus.target.label : '等待操作';
   let focusPosition = focus?.target ? `${focus.index + 1}/${focus.targets.length}` : `0/${focus?.targets?.length || 0}`;
 
@@ -415,6 +444,15 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
       controlHelp = '环视星轨舰桥 · 瞄准星盘/翼台/顶舱展开';
       focusTargetLabel = ui.gazeFocusLabel || '转头瞄准星盘、翼台或顶舱入口';
       focusPosition = focusedTargetId ? '锁定' : '环视';
+    } else if (screen === 'tutorial') {
+      controlPrefix = '教程';
+      controlHelp = tutorialIsControlSlide
+        ? '注视下方选择方式或下一张继续'
+        : '注视下方按钮切换或全部跳过';
+      focusTargetLabel = ui.gazeFocusLabel || (tutorialIsControlSlide
+        ? '注视下方选「镜腿/视线」或「下一张」'
+        : '注视「下一张」继续或「全部跳过」');
+      focusPosition = focusedTargetId ? '锁定' : '待瞄';
     } else {
       controlPrefix = '视线';
       controlHelp = isBridgeZone(screen)
@@ -427,6 +465,11 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
     controlPrefix = '降级';
     controlHelp = '传感器不可用 · 上下滑选焦 · 单击确认 · 双击返回';
   }
+
+  const voiceCommandPageCount = VOICE_COMMAND_PAGES.length;
+  const rawVoicePage = Math.floor(Number(ui.voiceCommandPageIndex) || 0);
+  const voiceCommandPageIndex = ((rawVoicePage % voiceCommandPageCount) + voiceCommandPageCount) % voiceCommandPageCount;
+  const voiceCommandPage = VOICE_COMMAND_PAGES[voiceCommandPageIndex] || VOICE_COMMAND_PAGES[0];
 
   const nextObjectiveTitle = nextTarget ? nextTarget.name : '十星全部接管';
   const nextObjectiveMeta = nextTarget
@@ -574,5 +617,18 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
     hasActiveExpedition: Boolean(state.fleet.expedition),
     resultData: ui.selectedResult ? resultModel(ui.selectedResult, state) : null,
     completed: Boolean(state.completedAt),
+    tutorialIndex,
+    tutorialTotal,
+    tutorialSlide,
+    tutorialIsLast,
+    tutorialIsControlSlide,
+    tutorialFromMenu,
+    tutorialNextLabel,
+    tutorialTempleLabel,
+    tutorialGazeLabel,
+    tutorialStageHeight,
+    voiceCommandPageIndex,
+    voiceCommandPageCount,
+    voiceCommandPage,
   };
 }

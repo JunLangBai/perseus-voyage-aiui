@@ -3,11 +3,11 @@
 // and temple swipe/tap activation share the exact same deterministic state transitions.
 
 import * as Game from '../game/engine.js';
-import { PLANETS } from '../game/content.js';
+import { PLANETS, TUTORIAL_SLIDES } from '../game/content.js';
 import { isBridgeHub, isBridgeZone } from '../interaction/bridge-spatial.js';
 import { normalizeSectorIndex, sectorPlanets, STARFIELD_SECTORS } from '../interaction/starfield.js';
 import { DEFAULT_VIEWPORT } from './gaze-layout.js';
-import { ownerLabel, PLANET_BY_ID } from './view-model.js';
+import { ownerLabel, PLANET_BY_ID, resolveControlMode } from './view-model.js';
 
 export { DEFAULT_VIEWPORT };
 
@@ -21,9 +21,7 @@ export function buildFocusTargets(screen, game, ui = {}, actions = {}) {
 
   if (screen === 'menu') {
     const hasReset = game ? Boolean(game.started) : Boolean(ui.menuStarted);
-    const controlMode = game?.settings?.controlMode === 'temple' || game?.settings?.spatialMode === 'temple'
-      ? 'temple'
-      : 'gaze';
+    const controlMode = resolveControlMode(game);
     const ttsMode = game?.settings?.ttsMode || 'critical';
     const ttsLabel = ttsMode === 'full' ? '完整' : ttsMode === 'off' ? '关闭' : '仅关键';
 
@@ -44,9 +42,19 @@ export function buildFocusTargets(screen, game, ui = {}, actions = {}) {
       run: call('cycleTtsMode'),
     });
     add({
+      id: 'menu-voice-commands',
+      label: '语音指令列表',
+      run: call('goVoiceCommands'),
+    });
+    add({
       id: 'menu-colony-upkeep',
       label: ui.menuUpkeepLabel || `殖民地维持：${game?.settings?.colonyUpkeepEnabled ? '开启' : '关闭'}`,
       run: call('toggleColonyUpkeep'),
+    });
+    add({
+      id: 'menu-tutorial',
+      label: '新手教程',
+      run: call('openTutorial', { fromMenu: true }),
     });
     if (hasReset) {
       add({
@@ -59,6 +67,64 @@ export function buildFocusTargets(screen, game, ui = {}, actions = {}) {
       id: 'menu-exit',
       label: '退出游戏',
       run: call('requestExit'),
+    });
+    return targets;
+  }
+
+  if (screen === 'tutorial') {
+    const rawIdx = Number(ui.tutorialIndex) || 0;
+    const clampedIdx = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Math.floor(rawIdx)));
+    const slide = TUTORIAL_SLIDES[clampedIdx] || TUTORIAL_SLIDES[0];
+    const isControlSlide = slide?.id === 'controls';
+    const isLast = clampedIdx >= TUTORIAL_SLIDES.length - 1;
+    const controlMode = resolveControlMode(game);
+    const nextLabel = isLast
+      ? (ui.tutorialFromMenu ? '完成教程' : '开始远征')
+      : `下一张 (${clampedIdx + 1}/${TUTORIAL_SLIDES.length})`;
+    if (isControlSlide) {
+      add({
+        id: 'tutorial-mode-temple',
+        label: controlMode === 'temple' ? '镜腿操控（当前·默认）' : '切换为镜腿操控',
+        default: controlMode === 'temple',
+        run: call('selectControlMode', { mode: 'temple' }),
+      });
+      add({
+        id: 'tutorial-mode-gaze',
+        label: controlMode === 'gaze' ? '视线控制（当前）' : '切换为视线控制',
+        default: controlMode === 'gaze',
+        run: call('selectControlMode', { mode: 'gaze' }),
+      });
+    }
+    add({
+      id: 'tutorial-skip',
+      label: '全部跳过',
+      run: call('skipTutorial'),
+    });
+    add({
+      id: 'tutorial-next',
+      label: nextLabel,
+      default: !isControlSlide,
+      run: call('nextTutorialSlide'),
+    });
+    return targets;
+  }
+
+  if (screen === 'voice-commands') {
+    add({
+      id: 'voice-help-prev',
+      label: '上一页',
+      run: call('stepVoiceCommandPage', { delta: -1 }),
+    });
+    add({
+      id: 'voice-help-back',
+      label: '返回系统菜单',
+      run: call('goMenu'),
+    });
+    add({
+      id: 'voice-help-next',
+      label: '下一页',
+      default: true,
+      run: call('stepVoiceCommandPage', { delta: 1 }),
     });
     return targets;
   }

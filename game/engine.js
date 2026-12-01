@@ -87,7 +87,7 @@ function normalizeSpatialMode(source) {
   if (source?.gazeControlEnabled !== undefined) {
     return source.gazeControlEnabled ? 'spatial' : 'temple';
   }
-  return 'spatial';
+  return 'temple';
 }
 
 function normalizeTtsMode(value) {
@@ -184,11 +184,12 @@ export function createDefaultState(now = Date.now()) {
     started: false,
     startedAt: null,
     selectedStartId: null,
+    tutorialCompleted: false,
     settings: {
       colonyUpkeepEnabled: true,
-      controlMode: 'gaze',
-      spatialMode: 'spatial',
-      gazeControlEnabled: true,
+      controlMode: 'temple',
+      spatialMode: 'temple',
+      gazeControlEnabled: false,
       ttsMode: 'critical',
       voiceListenEnabled: true,
     },
@@ -304,6 +305,9 @@ export function normalizeState(raw, now = Date.now()) {
     state.resources.ships,
   );
   state.fleet.maintenanceOverdue = Boolean(state.fleet.maintenanceOverdue);
+  state.tutorialCompleted = raw.tutorialCompleted !== undefined
+    ? Boolean(raw.tutorialCompleted)
+    : Boolean(state.started);
 
   PLANETS.forEach((planet) => {
     state.planets[planet.id] = normalizePlanetState(raw.planets && raw.planets[planet.id], planet);
@@ -704,7 +708,7 @@ export function setControlMode(inputState, mode) {
   const state = clone(inputState);
   const resolvedControl = typeof mode === 'boolean'
     ? (mode ? 'gaze' : 'temple')
-    : (mode === 'temple' ? 'temple' : 'gaze');
+    : (mode === 'gaze' || mode === 'spatial' ? 'gaze' : 'temple');
   const resolvedSpatial = resolvedControl === 'temple' ? 'temple' : 'spatial';
   state.settings = {
     ...normalizeSettings(state.settings),
@@ -718,7 +722,7 @@ export function setControlMode(inputState, mode) {
 export function setSpatialMode(inputState, mode) {
   const resolvedControl = typeof mode === 'boolean'
     ? (mode ? 'gaze' : 'temple')
-    : (mode === 'temple' ? 'temple' : 'gaze');
+    : (mode === 'spatial' || mode === 'gaze' ? 'gaze' : 'temple');
   return setControlMode(inputState, resolvedControl);
 }
 
@@ -746,6 +750,12 @@ export function setVoiceListenEnabled(inputState, enabled) {
     ...normalizeSettings(state.settings),
     voiceListenEnabled: Boolean(enabled),
   };
+  return state;
+}
+
+export function setTutorialCompleted(inputState, completed = true) {
+  const state = clone(inputState);
+  state.tutorialCompleted = Boolean(completed);
   return state;
 }
 

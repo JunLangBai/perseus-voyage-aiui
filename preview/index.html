@@ -4,14 +4,14 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>英仙座远航 · Rokid AIUI 视线/镜腿双模硬件预览</title>
-    <link rel="stylesheet" href="../styles/app.css?v=20261130-holodeck" />
-    <link rel="stylesheet" href="./preview.css?v=20261130-holodeck" />
+    <link rel="stylesheet" href="../styles/app.css?v=20261201-temple-default" />
+    <link rel="stylesheet" href="./preview.css?v=20261201-temple-default" />
   </head>
   <body class="preview-body">
     <main class="preview-wrap">
       <div class="preview-label">
         <span>ROKID AIUI / 480 × 352 立体星轨全息舰桥</span>
-        <span id="sensor-badge">视线控制模式（环视星盘/翼台/顶舱 · 停留展开）</span>
+        <span id="sensor-badge">镜腿操控模式（传感器已关闭）</span>
       </div>
       <section id="app" class="app-shell" aria-label="英仙座远航眼镜视口预览">
         <div id="cockpit-bg-layer" class="cockpit-bg-layer">
@@ -27,7 +27,7 @@
       </section>
       <section id="glasses-sim" class="glasses-sim" aria-label="Rokid 眼镜视线、镜腿与语音模拟">
         <div class="sim-row">
-          <button type="button" class="sim-btn" data-sim="toggle-mode" id="sim-mode-btn">切换为镜腿操控</button>
+          <button type="button" class="sim-btn" data-sim="toggle-mode" id="sim-mode-btn">切换为视线控制</button>
           <button type="button" class="sim-btn" data-sim="recenter">校准准星回正</button>
           <button type="button" class="sim-btn" data-sim="sim-fallback" id="sim-fallback-btn">模拟传感器失效</button>
         </div>
@@ -55,10 +55,19 @@
           <button type="button" class="sim-btn sim-voice-tts" data-sim="cycle-tts" id="sim-tts-btn">TTS: 仅关键</button>
         </div>
         <p class="preview-help">
-          立体星轨全息舰桥：移动指针（或拖 YAW/PITCH 滑块）可环视中央八角星盘、下舷双轴前倾翼台（左舷总览/右舷舰队）与上舷顶舱翼片（系统菜单/语音指令），战术准星停留 0.8 秒后在面前展开并固定；注视底部“返回控制台”按钮即收起回到星轨舰桥。切至镜腿模式则关闭传感器，由镜腿上下滑环视并单击展开。
+          立体星轨全息舰桥：默认开启「镜腿操控」（关闭传感器，由镜腿上下滑环视并单击展开、双击返回，也可在新手教程第 2 页或系统菜单随时切换）。切至「视线控制」后，移动指针（或拖 YAW/PITCH 滑块）可环视中央八角星盘、下舷双轴前倾翼台（左舷总览/右舷舰队）与上舷顶舱翼片（系统菜单/语音指令），战术准星停留 1.1 秒后在面前展开并固定；注视底部“返回控制台”按钮即收起回到星轨舰桥（切换界面后自动留有 0.5 秒视线缓冲）。
         </p>
       </section>
+      <section id="capture-bar" class="capture-bar" aria-label="眼镜视口录屏与截图工具">
+        <div class="sim-row">
+          <button type="button" class="sim-btn capture-btn-primary" id="capture-record-btn">开始录制视口</button>
+          <button type="button" class="sim-btn" id="capture-snap-btn">截取视口 PNG</button>
+          <button type="button" class="sim-btn" id="capture-clean-btn">纯净录制视图</button>
+        </div>
+        <div id="capture-status" class="capture-status">直存目录：F:\Github\AGnet\output</div>
+      </section>
     </main>
-    <script type="module" src="./app.js?v=20261130-holodeck"></script>
+    <script type="module" src="./app.js?v=20261201-temple-default"></script>
+    <script type="module" src="./recorder.js?v=20261201-rec4"></script>
   </body>
 </html>

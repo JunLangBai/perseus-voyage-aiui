@@ -1,20 +1,42 @@
-// Layered TTS Speech Controller for Rokid AIUI & Browser Preview (v2.0)
+// Layered TTS Speech Controller for Rokid AIUI & Browser Preview (v2.1)
 // Follows AIUI references/apis/ai.md strictly:
 // - Short P0/P2 announcements use speechSynthesis.speak(utterance, 'enqueue') by default so
 //   consecutive announcements play completely without cutting each other off.
-// - Interruptible P1 long reading (mail detail) uses speechSynthesis.synthesize() + SpeechAudioPlayer
+// - Interruptible P1 long reading (tutorial / mail detail) uses speechSynthesis.synthesize() + SpeechAudioPlayer
 //   because AIUI does not expose speechSynthesis.cancel(). Crucially, task.finished signals synthesis
 //   completion (much earlier than audio playback end), so player.destroy() is deferred until actual
 //   playback completion or explicit stopLongPlayback().
-// - Safely degrades with 0 errors when speech APIs or voice IDs are unavailable.
+// - Native Rokid AIUI strictly keeps default rate = 1 (some Rokid speech services reject non-default rate)
+//   and retries automatically with bare default utterance (voice = null, rate = 1) -> speak() fallback if a
+//   voice ID or synthesis task errors synchronously or asynchronously before playback starts.
+// - Browser Web Speech preview prefers local offline voices (localService === true, e.g. Yaoyao/Huihui)
+//   so blocked/failing cloud voices (Google / Online Neural) never silence playback, with automatic fallback.
 
 import { MAINTENANCE_OVERDUE_TTS, TTS_VOICES } from '../game/content.js';
 
 export const OVERDUE_ALERT_COOLDOWN_MS = 60 * 1000;
 export const DUPLICATE_P2_COOLDOWN_MS = 2200;
+export const AIUI_TTS_RATE = 1;
+export const DEFAULT_TTS_RATE = 1.25;
+export const TUTORIAL_TTS_RATE = 1.35;
 const PLAYBACK_POLL_MS = 250;
 const FALLBACK_CHAR_DURATION_SEC = 0.35;
 const FALLBACK_END_BUFFER_MS = 3000;
+
+const PREFERRED_LOCAL_BROWSER_ZH_FEMALE_VOICES = Object.freeze([
+  'yaoyao',
+  'tingting',
+  'meijia',
+  'yating',
+  'hanhan',
+  'xiaoxiao',
+  'xiaoyi',
+  'xiaohan',
+  'xiaomo',
+  'xiaoxuan',
+  'xiaorui',
+  'huihui',
+]);
 
 function getSpeechApis(env = globalThis) {
   const synth = env?.speechSynthesis || null;
@@ -23,11 +45,61 @@ function getSpeechApis(env = globalThis) {
   return { synth, Utterance, AudioPlayer };
 }
 
-function createUtterance(Utterance, text, voiceId = null) {
+function normalizeRate(rawRate, defaultRate = DEFAULT_TTS_RATE) {
+  const num = Number(rawRate);
+  if (!Number.isFinite(num) || num <= 0) return defaultRate;
+  return Math.max(0.5, Math.min(2.0, num));
+}
+
+function pickBrowserVoice(synth, voiceHint = null) {
+  if (!synth || typeof synth.getVoices !== 'function') return null;
+  let voices = [];
+  try {
+    voices = synth.getVoices() || [];
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(voices) || voices.length === 0) return null;
+
+  const zhVoices = voices.filter((v) => /^zh/i.test(String(v?.lang || '')));
+  if (zhVoices.length === 0) return null;
+
+  // Strongly prefer localService === true voices so blocked/unreachable cloud TTS
+  // (e.g. Google 普通话 in China or offline/throttled Edge Online Neural voices) never causes total silence.
+  const localZhVoices = zhVoices.filter((v) => v?.localService === true);
+  if (localZhVoices.length === 0) {
+    // Returning null lets the browser use its built-in OS default voice safely.
+    return null;
+  }
+
+  const isMaleHint = typeof voiceHint === 'string' && voiceHint.startsWith('male-');
+  if (isMaleHint) {
+    const male = localZhVoices.find((v) => /kangkang|yunxi|yunyang|yunjian|male/i.test(String(v?.name || '')));
+    if (male) return male;
+  }
+
+  for (const token of PREFERRED_LOCAL_BROWSER_ZH_FEMALE_VOICES) {
+    const hit = localZhVoices.find((v) => String(v?.name || '').toLowerCase().includes(token));
+    if (hit) return hit;
+  }
+
+  const nonMale = localZhVoices.find((v) => !/kangkang|yunxi|yunyang|yunjian|male/i.test(String(v?.name || '')));
+  return nonMale || localZhVoices[0] || null;
+}
+
+function createUtterance(Utterance, text, voiceId = null, options = {}) {
   const utterance = new Utterance(text);
+  if (options.bare) {
+    try {
+      utterance.voice = null;
+    } catch {
+      // Keep runtime default voice.
+    }
+    return utterance;
+  }
   utterance.lang = 'zh-CN';
-  utterance.rate = 1;
-  utterance.pitch = 1;
+  utterance.rate = normalizeRate(options.rate, options.defaultRate ?? AIUI_TTS_RATE);
+  utterance.pitch = Number.isFinite(Number(options.pitch)) ? Number(options.pitch) : 1;
   utterance.volume = 1;
   if (voiceId) {
     try {
@@ -105,6 +177,8 @@ export class VoiceTtsController {
     this.activePlayer = null;
     this.activeUtterance = null;
     this.pendingUtterances = new Set();
+    this.unsupportedVoiceIds = new Set();
+    this.pendingAutoplayReplay = null;
     this.playbackMonitorTimer = null;
     this.playbackListenerCleanups = [];
     this.playbackToken = 0;
@@ -154,6 +228,15 @@ export class VoiceTtsController {
     );
   }
 
+  isBrowserWebSpeech() {
+    const { synth } = getSpeechApis(this.env);
+    return Boolean(
+      synth
+      && !this.supportsInterruptiblePlayer()
+      && (typeof synth.getVoices === 'function' || typeof synth.cancel === 'function'),
+    );
+  }
+
   shouldSpeak(priority, options = {}) {
     const mode = this.getMode?.() || 'critical';
     if (mode === 'off') return false;
@@ -170,11 +253,20 @@ export class VoiceTtsController {
     return false;
   }
 
+  retryPendingAutoplay() {
+    const pending = this.pendingAutoplayReplay;
+    if (!pending || this.speaking) return false;
+    this.pendingAutoplayReplay = null;
+    this.speakInterruptible(pending.text, pending.options);
+    return true;
+  }
+
   stopLongPlayback(options = {}) {
     const forceCancel = Boolean(options.forceCancel);
     const wasSpeakingLong = this.speaking
       || Boolean(this.activePlayer || this.activeTask || this.activeUtterance);
 
+    this.pendingAutoplayReplay = null;
     this.playbackToken += 1;
     this.clearPlaybackMonitor();
     this.clearPlaybackListeners();
@@ -232,6 +324,45 @@ export class VoiceTtsController {
     this.stopLongPlayback({ forceCancel: true });
   }
 
+  speakAiuiDirect(synth, Utterance, cleanText, selectedVoice, speakMode) {
+    const callSpeak = (utterance) => {
+      try {
+        synth.speak(utterance, speakMode);
+      } catch (err) {
+        if (speakMode !== undefined) {
+          synth.speak(utterance);
+          return;
+        }
+        throw err;
+      }
+    };
+
+    const effectiveVoice = selectedVoice && !this.unsupportedVoiceIds.has(selectedVoice)
+      ? selectedVoice
+      : null;
+
+    if (effectiveVoice) {
+      try {
+        const utterance = createUtterance(Utterance, cleanText, effectiveVoice, {
+          rate: AIUI_TTS_RATE,
+          defaultRate: AIUI_TTS_RATE,
+        });
+        callSpeak(utterance);
+        return { ok: true, voice: effectiveVoice, mode: speakMode };
+      } catch {
+        this.unsupportedVoiceIds.add(effectiveVoice);
+      }
+    }
+
+    try {
+      const bareUtterance = createUtterance(Utterance, cleanText, null, { bare: true });
+      callSpeak(bareUtterance);
+      return { ok: true, voice: null, mode: speakMode };
+    } catch {
+      return { ok: false, reason: 'speak-error' };
+    }
+  }
+
   speakImmediate(priority, text, options = {}) {
     const cleanText = String(text || '').trim();
     if (!cleanText) return { ok: false, reason: 'empty' };
@@ -261,30 +392,6 @@ export class VoiceTtsController {
 
     const voiceId = options.voice !== undefined ? options.voice : TTS_VOICES.default;
     const speakMode = options.interrupt ? 'immediate' : 'enqueue';
-    const trySpeak = (selectedVoice) => {
-      const utterance = createUtterance(Utterance, cleanText, selectedVoice);
-      if (this.supportsInterruptiblePlayer()) {
-        synth.speak(utterance, speakMode);
-      } else {
-        if (options.interrupt && typeof synth.cancel === 'function') {
-          try {
-            synth.cancel();
-            this.pendingUtterances.clear();
-          } catch {
-            // Ignore cancel errors in browser preview.
-          }
-        }
-        // Keep strong reference until onend/onerror to prevent browser GC from truncating speech.
-        this.pendingUtterances.add(utterance);
-        const release = () => {
-          this.pendingUtterances.delete(utterance);
-        };
-        utterance.onend = release;
-        utterance.onerror = release;
-        synth.speak(utterance);
-      }
-    };
-
     const recordSuccess = (usedVoice) => {
       if (priority === 2) {
         this.lastP2Text = cleanText;
@@ -293,19 +400,73 @@ export class VoiceTtsController {
       return { ok: true, voice: usedVoice, mode: speakMode };
     };
 
-    try {
-      trySpeak(voiceId);
-      return recordSuccess(voiceId);
-    } catch {
-      if (voiceId) {
+    // Native Rokid AIUI path: strictly keep rate = 1 for maximum TTS backend compatibility
+    if (!this.isBrowserWebSpeech()) {
+      const aiuiResult = this.speakAiuiDirect(synth, Utterance, cleanText, voiceId, speakMode);
+      if (!aiuiResult.ok) return aiuiResult;
+      return recordSuccess(aiuiResult.voice);
+    }
+
+    // Browser Web Speech preview path: local offline voice first + automatic fallback on error
+    const rate = normalizeRate(options.rate, DEFAULT_TTS_RATE);
+    const speakBrowser = (selectedVoice, selectedRate, allowFallback) => {
+      const utterance = createUtterance(Utterance, cleanText, selectedVoice, {
+        rate: selectedRate,
+        defaultRate: DEFAULT_TTS_RATE,
+        pitch: options.pitch,
+      });
+      if (options.interrupt && typeof synth.cancel === 'function') {
         try {
-          trySpeak(null);
-          return recordSuccess(null);
+          synth.cancel();
+          this.pendingUtterances.clear();
         } catch {
-          return { ok: false, reason: 'speak-error' };
+          // Ignore cancel errors in browser preview.
         }
       }
-      return { ok: false, reason: 'speak-error' };
+      if (synth.paused && typeof synth.resume === 'function') {
+        try {
+          synth.resume();
+        } catch {
+          // Ignore browser resume errors.
+        }
+      }
+      // Keep strong reference until onend/onerror to prevent browser GC from truncating speech.
+      this.pendingUtterances.add(utterance);
+      const release = () => {
+        this.pendingUtterances.delete(utterance);
+      };
+      utterance.onend = release;
+      utterance.onerror = (event) => {
+        release();
+        const errCode = String(event?.error || '').toLowerCase();
+        if (
+          allowFallback
+          && errCode !== 'canceled'
+          && errCode !== 'interrupted'
+          && errCode !== 'not-allowed'
+          && (selectedVoice !== null || selectedRate !== AIUI_TTS_RATE)
+        ) {
+          try {
+            speakBrowser(null, AIUI_TTS_RATE, false);
+          } catch {
+            // Ignore fallback speak error.
+          }
+        }
+      };
+      synth.speak(utterance);
+    };
+
+    const browserVoice = pickBrowserVoice(synth, voiceId);
+    try {
+      speakBrowser(browserVoice, rate, true);
+      return recordSuccess(voiceId);
+    } catch {
+      try {
+        speakBrowser(null, AIUI_TTS_RATE, false);
+        return recordSuccess(null);
+      } catch {
+        return { ok: false, reason: 'speak-error' };
+      }
     }
   }
 
@@ -323,42 +484,76 @@ export class VoiceTtsController {
     const token = this.playbackToken;
     const voiceId = options.voice !== undefined ? options.voice : TTS_VOICES.default;
 
-    // Native AIUI path: synthesize() + SpeechAudioPlayer for instant stop/destroy support
+    // Native AIUI path: synthesize() + SpeechAudioPlayer with rate = 1 and async fallback chain
     if (typeof synth.synthesize === 'function' && typeof AudioPlayer === 'function') {
       this.setSpeaking(true);
-      const runSynthesis = async (selectedVoice) => {
-        const utterance = createUtterance(Utterance, cleanText, selectedVoice);
-        return synth.synthesize(utterance);
-      };
+      const attempts = [];
+      if (voiceId && !this.unsupportedVoiceIds.has(voiceId)) {
+        attempts.push({ voice: voiceId, bare: false });
+      }
+      attempts.push({ voice: null, bare: true });
 
-      let task = null;
-      try {
-        task = await runSynthesis(voiceId);
-      } catch {
-        if (voiceId && token === this.playbackToken) {
-          try {
-            task = await runSynthesis(null);
-          } catch {
-            if (token === this.playbackToken) this.setSpeaking(false);
-            return { ok: false, reason: 'synthesize-error' };
+      const startAiuiAttempt = async (attemptIndex) => {
+        if (token !== this.playbackToken) {
+          return { ok: false, reason: 'cancelled' };
+        }
+        if (attemptIndex >= attempts.length) {
+          // Last-resort fallback: play directly through shared AIUI speechSynthesis.speak()
+          if (typeof synth.speak === 'function') {
+            const direct = this.speakAiuiDirect(synth, Utterance, cleanText, null, 'immediate');
+            if (token === this.playbackToken) {
+              this.setSpeaking(false);
+            }
+            if (direct.ok) {
+              return { ok: true, interruptible: false, fallback: 'speak' };
+            }
           }
-        } else {
-          if (token === this.playbackToken) this.setSpeaking(false);
+          if (token === this.playbackToken) {
+            this.setSpeaking(false);
+          }
           return { ok: false, reason: 'synthesize-error' };
         }
-      }
 
-      if (!task || token !== this.playbackToken) {
+        const attempt = attempts[attemptIndex];
+        let task = null;
         try {
-          task?.abort?.();
+          const utterance = createUtterance(Utterance, cleanText, attempt.voice, {
+            rate: AIUI_TTS_RATE,
+            defaultRate: AIUI_TTS_RATE,
+            bare: attempt.bare,
+          });
+          task = await synth.synthesize(utterance);
         } catch {
-          // Ignore stale task abort error.
+          if (attempt.voice) {
+            this.unsupportedVoiceIds.add(attempt.voice);
+          }
+          return startAiuiAttempt(attemptIndex + 1);
         }
-        return { ok: false, reason: 'cancelled' };
-      }
 
-      try {
-        const player = new AudioPlayer(task);
+        if (!task || token !== this.playbackToken) {
+          try {
+            task?.abort?.();
+          } catch {
+            // Ignore stale task abort error.
+          }
+          return { ok: false, reason: 'cancelled' };
+        }
+
+        let player = null;
+        try {
+          player = new AudioPlayer(task);
+        } catch {
+          try {
+            task?.abort?.();
+          } catch {
+            // Ignore task abort error.
+          }
+          if (attempt.voice) {
+            this.unsupportedVoiceIds.add(attempt.voice);
+          }
+          return startAiuiAttempt(attemptIndex + 1);
+        }
+
         this.activeTask = task;
         this.activePlayer = player;
 
@@ -366,21 +561,50 @@ export class VoiceTtsController {
         let synthesisDone = task.state === 'completed';
         let synthesisDurationSec = null;
         let sawPlaying = false;
+        let audioProgressed = false;
         let lastCurrentTime = null;
         let stalledAtEndTicks = 0;
         const playStartedAt = Date.now();
 
-        const finishCleanup = () => {
-          if (cleaned || token !== this.playbackToken) return;
-          cleaned = true;
+        const teardownCurrent = () => {
           this.clearPlaybackMonitor();
           this.clearPlaybackListeners();
-          this.activeTask = null;
-          this.activePlayer = null;
+          if (this.activeTask === task) this.activeTask = null;
+          if (this.activePlayer === player) this.activePlayer = null;
+          try {
+            player.stop?.();
+          } catch {
+            // Ignore cleanup errors.
+          }
           try {
             player.destroy?.();
           } catch {
             // Ignore cleanup errors.
+          }
+        };
+
+        const finishCleanup = () => {
+          if (cleaned || token !== this.playbackToken) return;
+          cleaned = true;
+          teardownCurrent();
+          this.setSpeaking(false);
+        };
+
+        const handleAttemptError = () => {
+          if (cleaned || token !== this.playbackToken) return;
+          cleaned = true;
+          teardownCurrent();
+          try {
+            task.abort?.();
+          } catch {
+            // Ignore abort error.
+          }
+          if (!audioProgressed) {
+            if (attempt.voice) {
+              this.unsupportedVoiceIds.add(attempt.voice);
+            }
+            void startAiuiAttempt(attemptIndex + 1);
+            return;
           }
           this.setSpeaking(false);
         };
@@ -392,24 +616,31 @@ export class VoiceTtsController {
 
         // Listen for genuine audio playback completion on both SpeechAudioPlayer and its inner AudioPlayer.
         registerListener(player, 'ended', finishCleanup);
-        registerListener(player, 'error', finishCleanup);
+        registerListener(player, 'error', handleAttemptError);
         const innerAudio = player.audioPlayer && player.audioPlayer !== player
           ? player.audioPlayer
           : null;
         if (innerAudio) {
           registerListener(innerAudio, 'ended', finishCleanup);
-          registerListener(innerAudio, 'error', finishCleanup);
+          registerListener(innerAudio, 'error', handleAttemptError);
         }
 
-        // Only synthesis errors/aborts should tear down the player; synthesis completion
-        // (task.finished resolving) means audio bytes finished generating, NOT that playback ended!
-        registerListener(task, 'error', finishCleanup);
+        // Track actual audio chunks and handle synthesis errors with automatic fallback retry.
+        // Synthesis completion (task.finished resolving) means audio bytes finished generating, NOT playback end!
+        registerListener(task, 'chunk', () => {
+          audioProgressed = true;
+        });
+        registerListener(task, 'error', handleAttemptError);
         registerListener(task, 'abort', finishCleanup);
 
         if (task.finished && typeof task.finished.then === 'function') {
           task.finished.then(
             (meta) => {
               if (cleaned || token !== this.playbackToken) return;
+              if (task.state === 'errored') {
+                handleAttemptError();
+                return;
+              }
               synthesisDone = true;
               const normalized = normalizeDurationSeconds(meta?.duration, cleanText.length);
               if (normalized !== null) {
@@ -417,7 +648,7 @@ export class VoiceTtsController {
               }
             },
             () => {
-              finishCleanup();
+              handleAttemptError();
             },
           );
         }
@@ -438,6 +669,9 @@ export class VoiceTtsController {
 
           if (paused === false || (cur !== null && cur > 0.05)) {
             sawPlaying = true;
+          }
+          if (cur !== null && cur > 0.15) {
+            audioProgressed = true;
           }
 
           if (!synthesisDone) {
@@ -476,7 +710,7 @@ export class VoiceTtsController {
           if (noLiveProgress) {
             const estimatedSec = Math.max(
               dur || 0,
-              Math.max(3, cleanText.length * FALLBACK_CHAR_DURATION_SEC),
+              Math.max(3, (cleanText.length * FALLBACK_CHAR_DURATION_SEC) / AIUI_TTS_RATE),
             );
             if (Date.now() - playStartedAt >= estimatedSec * 1000 + FALLBACK_END_BUFFER_MS) {
               finishCleanup();
@@ -489,38 +723,98 @@ export class VoiceTtsController {
         pollTimer?.unref?.();
         this.playbackMonitorTimer = pollTimer;
 
-        player.play();
-        return { ok: true, interruptible: true };
-      } catch {
-        this.stopLongPlayback();
-        return { ok: false, reason: 'player-error' };
-      }
+        try {
+          player.play();
+          return { ok: true, interruptible: true, voice: attempt.voice };
+        } catch {
+          cleaned = true;
+          teardownCurrent();
+          try {
+            task.abort?.();
+          } catch {
+            // Ignore abort error.
+          }
+          if (attempt.voice) {
+            this.unsupportedVoiceIds.add(attempt.voice);
+          }
+          return startAiuiAttempt(attemptIndex + 1);
+        }
+      };
+
+      return startAiuiAttempt(0);
     }
 
-    // Browser preview fallback using Web Speech API (supports cancel + onend)
+    // Stripped AIUI runtime without SpeechAudioPlayer: use direct AIUI speak() with rate = 1
+    if (!this.isBrowserWebSpeech() && typeof synth.speak === 'function') {
+      const direct = this.speakAiuiDirect(synth, Utterance, cleanText, voiceId, 'immediate');
+      return direct.ok ? { ok: true, interruptible: false, voice: direct.voice } : direct;
+    }
+
+    // Browser preview fallback using Web Speech API (supports cancel + onend + local voice priority)
     if (typeof synth.speak === 'function') {
-      try {
-        const utterance = createUtterance(Utterance, cleanText, null);
+      const rate = normalizeRate(options.rate, DEFAULT_TTS_RATE);
+      const startBrowserSpeak = (selectedVoice, selectedRate, allowFallback) => {
+        const utterance = createUtterance(Utterance, cleanText, selectedVoice, {
+          rate: selectedRate,
+          defaultRate: DEFAULT_TTS_RATE,
+          pitch: options.pitch,
+        });
         this.activeUtterance = utterance;
         this.setSpeaking(true);
+        if (synth.paused && typeof synth.resume === 'function') {
+          try {
+            synth.resume();
+          } catch {
+            // Ignore browser resume errors.
+          }
+        }
         utterance.onend = () => {
           if (token === this.playbackToken) {
             this.activeUtterance = null;
             this.setSpeaking(false);
           }
         };
-        utterance.onerror = () => {
-          if (token === this.playbackToken) {
+        utterance.onerror = (event) => {
+          if (token !== this.playbackToken) return;
+          const errCode = String(event?.error || '').toLowerCase();
+          if (errCode === 'not-allowed') {
             this.activeUtterance = null;
             this.setSpeaking(false);
+            this.pendingAutoplayReplay = { text: cleanText, options };
+            return;
           }
+          if (
+            allowFallback
+            && errCode !== 'canceled'
+            && errCode !== 'interrupted'
+            && (selectedVoice !== null || selectedRate !== AIUI_TTS_RATE)
+          ) {
+            try {
+              startBrowserSpeak(null, AIUI_TTS_RATE, false);
+              return;
+            } catch {
+              // Fall through to clean shutdown.
+            }
+          }
+          this.activeUtterance = null;
+          this.setSpeaking(false);
         };
         synth.speak(utterance);
+      };
+
+      const browserVoice = pickBrowserVoice(synth, voiceId);
+      try {
+        startBrowserSpeak(browserVoice, rate, true);
         return { ok: true, interruptible: true };
       } catch {
-        this.activeUtterance = null;
-        this.setSpeaking(false);
-        return { ok: false, reason: 'speak-error' };
+        try {
+          startBrowserSpeak(null, AIUI_TTS_RATE, false);
+          return { ok: true, interruptible: true };
+        } catch {
+          this.activeUtterance = null;
+          this.setSpeaking(false);
+          return { ok: false, reason: 'speak-error' };
+        }
       }
     }
 

@@ -5,9 +5,13 @@
 export const GAZE_CONFIG = Object.freeze({
   frequency: 30,
   frameIntervalMs: 33,
-  dwellMs: 850,
+  dwellMs: 1200,
   confirmFrameMs: 80,
-  repeatCooldownMs: 360,
+  repeatCooldownMs: 180,
+  repeatMinCooldownMs: 140,
+  repeatMinDwellMs: 680,
+  repeatRampSteps: 5,
+  transitionDelayMs: 500,
   readingGapMs: 360,
   sensorTimeoutMs: 900,
   maxCursorStepPx: 22,
@@ -23,6 +27,48 @@ export const GAZE_CONFIG = Object.freeze({
   jitterDeadbandDegrees: 0.35,
   spatialUpdateMilliseconds: 33,
 });
+
+// Progressive acceleration curve for continuously repeatable gaze buttons (build/repair/±10/trade):
+// Starts at the normal button dwell duration (repeatCount === 0) and smoothly accelerates over
+// repeatRampSteps consecutive triggers until reaching a gently faster capped cruise speed.
+export function computeRepeatTiming(repeatCount = 0, options = {}) {
+  const baseDwell = Math.max(100, Number(options.dwellMs) || GAZE_CONFIG.dwellMs);
+  const count = Math.max(0, Math.floor(Number(repeatCount) || 0));
+  if (count === 0) {
+    return {
+      dwellMs: baseDwell,
+      cooldownMs: 0,
+    };
+  }
+  const minDwell = clamp(
+    Number(options.repeatMinDwellMs) || GAZE_CONFIG.repeatMinDwellMs,
+    100,
+    baseDwell,
+  );
+  const maxCooldown = Math.max(
+    0,
+    options.repeatCooldownMs !== undefined
+      ? Number(options.repeatCooldownMs)
+      : GAZE_CONFIG.repeatCooldownMs,
+  );
+  const minCooldown = clamp(
+    options.repeatMinCooldownMs !== undefined
+      ? Number(options.repeatMinCooldownMs)
+      : GAZE_CONFIG.repeatMinCooldownMs,
+    0,
+    maxCooldown,
+  );
+  const steps = Math.max(1, Math.round(Number(options.repeatRampSteps) || GAZE_CONFIG.repeatRampSteps));
+  const progress = clamp(count / steps, 0, 1);
+  const cooldownMs = Math.round(maxCooldown - (maxCooldown - minCooldown) * progress);
+  const targetMinTotal = Math.min(baseDwell, minDwell + minCooldown);
+  const targetTotal = Math.round(baseDwell - (baseDwell - targetMinTotal) * progress);
+  const dwellMs = clamp(targetTotal - cooldownMs, minDwell, baseDwell);
+  return {
+    dwellMs,
+    cooldownMs,
+  };
+}
 
 export function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));

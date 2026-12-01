@@ -108,6 +108,8 @@ test('all interactive screens produce in-bounds, non-overlapping gaze hit boxes 
   const state = startedState();
   const screens = [
     { screen: 'menu', ui: { menuStarted: true } },
+    { screen: 'tutorial', ui: { tutorialIndex: 0 } },
+    { screen: 'voice-commands', ui: { voiceCommandPageIndex: 0 } },
     { screen: 'opening', ui: {} },
     { screen: 'bridge-left', ui: {} },
     { screen: 'bridge-center', ui: {} },
@@ -180,6 +182,13 @@ test('2.5D starfield exposes far/mid/near depth grading, in-bounds drop footprin
     const filePath = path.join(root, hudAsset);
     assert.ok(existsSync(filePath), `missing static HUD backdrop: ${hudAsset}`);
     assert.ok(statSync(filePath).size <= 8192, `HUD backdrop too large for Rokid Glasses: ${hudAsset}`);
+  }
+
+  for (let i = 1; i <= 7; i += 1) {
+    const slideAsset = `assets/tutorial/slide-0${i}.png`;
+    const filePath = path.join(root, slideAsset);
+    assert.ok(existsSync(filePath), `missing tutorial PNG slide: ${slideAsset}`);
+    assert.ok(statSync(filePath).size <= 20480, `tutorial PNG too large for Rokid Glasses: ${slideAsset}`);
   }
 
   // Distinct spatial formations between inner and outer sectors so switching feels genuinely spatial.

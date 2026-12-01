@@ -455,10 +455,27 @@ test('undersized fleet produces a crushing defeat', () => {
 
 test('v2.0 settings defaults, setters, and lossless v1.x save migration work cleanly', () => {
   const fresh = createDefaultState(START);
-  assert.equal(fresh.settings.spatialMode, 'spatial');
-  assert.equal(fresh.settings.gazeControlEnabled, true);
+  assert.equal(fresh.settings.controlMode, 'temple');
+  assert.equal(fresh.settings.spatialMode, 'temple');
+  assert.equal(fresh.settings.gazeControlEnabled, false);
   assert.equal(fresh.settings.ttsMode, 'critical');
   assert.equal(fresh.settings.voiceListenEnabled, true);
+
+  // Legacy v1.x save with explicit gazeControlEnabled = true preserves gaze mode
+  const legacyGazeRaw = structuredClone(startTide());
+  legacyGazeRaw.settings = { colonyUpkeepEnabled: true, gazeControlEnabled: true };
+  const migratedGaze = normalizeState(legacyGazeRaw, START);
+  assert.equal(migratedGaze.settings.controlMode, 'gaze');
+  assert.equal(migratedGaze.settings.spatialMode, 'spatial');
+  assert.equal(migratedGaze.settings.gazeControlEnabled, true);
+
+  // Legacy v1.x save without controlMode/gazeControlEnabled defaults to temple
+  const legacyMinimalRaw = structuredClone(startTide());
+  legacyMinimalRaw.settings = { colonyUpkeepEnabled: true };
+  const migratedDefault = normalizeState(legacyMinimalRaw, START);
+  assert.equal(migratedDefault.settings.controlMode, 'temple');
+  assert.equal(migratedDefault.settings.spatialMode, 'temple');
+  assert.equal(migratedDefault.settings.gazeControlEnabled, false);
 
   // Legacy v1.x save without v2.0 fields migrates cleanly
   const legacyRaw = structuredClone(startTide());
@@ -470,6 +487,7 @@ test('v2.0 settings defaults, setters, and lossless v1.x save migration work cle
 
   const migrated = normalizeState(legacyRaw, START);
   assert.equal(migrated.settings.colonyUpkeepEnabled, false);
+  assert.equal(migrated.settings.controlMode, 'temple');
   assert.equal(migrated.settings.spatialMode, 'temple');
   assert.equal(migrated.settings.gazeControlEnabled, false);
   assert.equal(migrated.settings.ttsMode, 'critical');

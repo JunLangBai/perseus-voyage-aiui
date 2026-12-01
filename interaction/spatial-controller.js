@@ -9,6 +9,7 @@ import {
   anglesToCursor,
   applySoftEdgeFollow,
   clamp,
+  computeRepeatTiming,
   cursorToAngles,
   GAZE_CONFIG,
   normalizedQuaternion,
@@ -18,6 +19,7 @@ import {
 const FULL_TURN = Math.PI * 2;
 const GREEN = '#40ff5e';
 const GREEN_RING = 'rgba(64, 255, 94, 0.62)';
+const GREEN_BLOCKED = 'rgba(64, 255, 94, 0.36)';
 const GREEN_DIM = 'rgba(64, 255, 94, 0.30)';
 
 function defaultNow() {
@@ -50,20 +52,20 @@ export function neutralSpatialPatch() {
   };
 }
 
-export function drawReticle(ctx, x, y, progress, locked = false) {
+export function drawReticle(ctx, x, y, progress, locked = false, blocked = false) {
   if (!ctx) return;
   ctx.lineWidth = locked ? 1.4 : 1;
-  ctx.strokeStyle = locked ? GREEN : GREEN_RING;
+  ctx.strokeStyle = blocked ? GREEN_BLOCKED : (locked ? GREEN : GREEN_RING);
   ctx.beginPath();
   ctx.arc(x, y, 12, 0, FULL_TURN);
   ctx.stroke();
 
-  ctx.fillStyle = GREEN;
+  ctx.fillStyle = blocked ? GREEN_BLOCKED : GREEN;
   ctx.beginPath();
   ctx.arc(x, y, 2.2, 0, FULL_TURN);
   ctx.fill();
 
-  if (progress > 0) {
+  if (progress > 0 && !blocked) {
     ctx.lineWidth = 2.6;
     ctx.strokeStyle = GREEN;
     ctx.beginPath();
@@ -128,7 +130,17 @@ export class GazeAimController {
     this.height = Number(callbacks.height) || 352;
     this.dwellMs = Number(callbacks.dwellMs) || GAZE_CONFIG.dwellMs;
     this.confirmFrameMs = Number(callbacks.confirmFrameMs) || GAZE_CONFIG.confirmFrameMs;
-    this.repeatCooldownMs = Number(callbacks.repeatCooldownMs) || GAZE_CONFIG.repeatCooldownMs;
+    this.repeatCooldownMs = callbacks.repeatCooldownMs !== undefined
+      ? Math.max(0, Number(callbacks.repeatCooldownMs) || 0)
+      : GAZE_CONFIG.repeatCooldownMs;
+    this.repeatMinCooldownMs = callbacks.repeatMinCooldownMs !== undefined
+      ? Math.max(0, Number(callbacks.repeatMinCooldownMs) || 0)
+      : GAZE_CONFIG.repeatMinCooldownMs;
+    this.repeatMinDwellMs = Number(callbacks.repeatMinDwellMs) || GAZE_CONFIG.repeatMinDwellMs;
+    this.repeatRampSteps = Number(callbacks.repeatRampSteps) || GAZE_CONFIG.repeatRampSteps;
+    this.transitionDelayMs = callbacks.transitionDelayMs !== undefined
+      ? Math.max(0, Number(callbacks.transitionDelayMs) || 0)
+      : GAZE_CONFIG.transitionDelayMs;
     this.readingGapMs = Number(callbacks.readingGapMs) || GAZE_CONFIG.readingGapMs;
     this.sensorTimeoutMs = Number(callbacks.sensorTimeoutMs) || GAZE_CONFIG.sensorTimeoutMs;
 
@@ -142,13 +154,6 @@ export class GazeAimController {
     this.lastReadingAt = null;
     this.gyroAt = null;
     this.basePose = null;
-    this.latestPose = null;
-    this.hubAnchor = null;
-    this.inModuleSpace = false;
-    this.worldYaw = 0;
-    this.worldPitch = 0;
-    this.moduleOriginYaw = 0;
-    this.moduleOriginPitch = 0;
     this.yawOffset = 0;
     this.pitchOffset = 0;
     this.yaw = 0;
@@ -170,8 +175,10 @@ export class GazeAimController {
     this.focusTarget = null;
     this.focusSince = 0;
     this.latchedId = '';
+    this.repeatCount = 0;
     this.repeatCooldownUntil = 0;
     this.blockedAt = null;
+    this.transitionBlockedUntil = 0;
     this.lastDrawn = null;
 
     this._onSensorReading = null;
@@ -222,18 +229,6 @@ export class GazeAimController {
 
   recenter() {
     this.center();
-    if (this.latestPose) {
-      this.basePose = [...this.latestPose];
-      this.yawOffset = 0;
-      this.pitchOffset = 0;
-    }
-    this.worldYaw = 0;
-    this.worldPitch = 0;
-    this.moduleOriginYaw = 0;
-    this.moduleOriginPitch = 0;
-    this.hubAnchor = this.inModuleSpace
-      ? null
-      : (this.basePose ? { basePose: [...this.basePose], yawOffset: 0, pitchOffset: 0 } : null);
     this.requireMove();
     if (this.simulated) {
       this.lastReadingAt = this.now();
@@ -242,123 +237,49 @@ export class GazeAimController {
     this.wake();
   }
 
-  // Snapshot the active console (bridge-hub) spatial world origin before entering a 2D module.
-  saveHubAnchor() {
-    if (this.basePose) {
-      this.hubAnchor = {
-        basePose: [...this.basePose],
-        yawOffset: this.yawOffset,
-        pitchOffset: this.pitchOffset,
-      };
-    } else if (!this.hubAnchor) {
-      this.hubAnchor = {
-        basePose: null,
-        yawOffset: 0,
-        pitchOffset: 0,
-      };
-    }
-  }
-
-  resetHubAnchor() {
-    this.hubAnchor = null;
-    this.worldYaw = 0;
-    this.worldPitch = 0;
-    this.moduleOriginYaw = 0;
-    this.moduleOriginPitch = 0;
-  }
-
-  // Enter a 2D module screen with the reticle centered at the user's current physical head pose,
-  // while keeping hubAnchor intact so exiting back to the 3D console restores the original world space.
-  enterModuleCenter() {
-    this.inModuleSpace = true;
-    this.x = this.width * 0.5;
-    this.y = this.height * 0.5;
-    this.targetX = this.x;
-    this.targetY = this.y;
-    this.yaw = 0;
-    this.pitch = 0;
-    this.yawOffset = 0;
-    this.pitchOffset = 0;
-    this.basePose = this.latestPose ? [...this.latestPose] : null;
-    this.moduleOriginYaw = this.worldYaw;
-    this.moduleOriginPitch = this.worldPitch;
-    this.firstFrame = false;
-    this.lastDrawn = null;
-    this.requireMove();
-    this.wake();
-  }
-
-  // Enter or return to the 3D bridge-hub console:
-  // - If a hub world anchor was previously established, restore it and immediately project the user's
-  //   current physical head pose into that original console coordinate frame.
-  // - Otherwise (first entry in this session), establish a centered hub world anchor at the current pose.
-  enterHubSpace() {
-    this.inModuleSpace = false;
-    if (this.hubAnchor) {
-      if (this.hubAnchor.basePose) {
-        this.basePose = [...this.hubAnchor.basePose];
-        this.yawOffset = this.hubAnchor.yawOffset;
-        this.pitchOffset = this.hubAnchor.pitchOffset;
-        if (this.latestPose) {
-          const relative = relativeGazeAngles(this.basePose, this.latestPose);
-          if (relative) {
-            const followed = applySoftEdgeFollow(
-              relative.yaw,
-              relative.pitch,
-              this.yawOffset,
-              this.pitchOffset,
-            );
-            this.yaw = followed.yaw;
-            this.pitch = followed.pitch;
-            this.yawOffset = followed.yawOffset;
-            this.pitchOffset = followed.pitchOffset;
-          }
-        }
-      } else {
-        this.yaw = clamp(this.worldYaw, -GAZE_CONFIG.gyroMaxYawRad, GAZE_CONFIG.gyroMaxYawRad);
-        this.pitch = clamp(this.worldPitch, -GAZE_CONFIG.gyroMaxPitchRad, GAZE_CONFIG.gyroMaxPitchRad);
-        this.yawOffset = this.yaw;
-        this.pitchOffset = this.pitch;
-      }
-    } else {
-      this.yaw = 0;
-      this.pitch = 0;
-      this.yawOffset = 0;
-      this.pitchOffset = 0;
-      this.worldYaw = 0;
-      this.worldPitch = 0;
-      this.moduleOriginYaw = 0;
-      this.moduleOriginPitch = 0;
-      this.basePose = this.latestPose ? [...this.latestPose] : null;
-      this.hubAnchor = {
-        basePose: this.basePose ? [...this.basePose] : null,
-        yawOffset: 0,
-        pitchOffset: 0,
-      };
-    }
-
-    const mapped = anglesToCursor(this.yaw, this.pitch, this.width, this.height);
-    this.x = mapped.x;
-    this.y = mapped.y;
-    this.targetX = mapped.x;
-    this.targetY = mapped.y;
-    this.clearCanvas();
-    this.lastDrawn = { visible: false };
-    this.requireMove();
-    this.callbacks.onPoseUpdate?.(this.yaw, this.pitch);
-  }
-
   // Wake immediately from low-frequency external-canvas watchdog when switching back to a 2D module.
   wake() {
     if (!this.active || this.fallback || this.canvasUnavailable) return;
     this.queueNextFrame(0);
   }
 
+  getRepeatTiming(repeatCount = this.repeatCount) {
+    return computeRepeatTiming(repeatCount, {
+      dwellMs: this.dwellMs,
+      repeatCooldownMs: this.repeatCooldownMs,
+      repeatMinCooldownMs: this.repeatMinCooldownMs,
+      repeatMinDwellMs: this.repeatMinDwellMs,
+      repeatRampSteps: this.repeatRampSteps,
+    });
+  }
+
+  syncCursorToTarget() {
+    const pad = GAZE_CONFIG.cursorPaddingPx;
+    this.x = clamp(this.targetX, pad, Math.max(pad, this.width - pad));
+    this.y = clamp(this.targetY, pad, Math.max(pad, this.height - pad));
+  }
+
   requireMove() {
     this.blockedAt = [this.x, this.y];
+    this.transitionBlockedUntil = 0;
     this.latchedId = '';
+    this.repeatCount = 0;
     this.repeatCooldownUntil = 0;
     this.updateFocus(null, this.now());
+  }
+
+  beginTransitionDelay(delayMs = this.transitionDelayMs, options = {}) {
+    const now = Number.isFinite(options.now) ? options.now : this.now();
+    const waitMs = Math.max(0, Number(delayMs) || 0);
+    if (options.snapCursor) {
+      this.syncCursorToTarget();
+    }
+    this.blockedAt = null;
+    this.transitionBlockedUntil = waitMs > 0 ? now + waitMs : 0;
+    this.latchedId = '';
+    this.repeatCount = 0;
+    this.repeatCooldownUntil = 0;
+    this.updateFocus(null, now);
   }
 
   clearCanvas() {
@@ -413,15 +334,10 @@ export class GazeAimController {
     this.focusTarget = null;
     this.focusSince = 0;
     this.latchedId = '';
+    this.repeatCount = 0;
     this.repeatCooldownUntil = 0;
     this.blockedAt = null;
-    this.latestPose = null;
-    this.hubAnchor = null;
-    this.inModuleSpace = false;
-    this.worldYaw = 0;
-    this.worldPitch = 0;
-    this.moduleOriginYaw = 0;
-    this.moduleOriginPitch = 0;
+    this.transitionBlockedUntil = 0;
     this.simulated = false;
     this.sensorKind = '';
     this.setMode('idle');
@@ -479,13 +395,7 @@ export class GazeAimController {
 
   sensorFailed(kind) {
     this.stopSensor();
-    this.latestPose = null;
-    this.hubAnchor = null;
     this.anchorToCursor();
-    this.worldYaw = this.yaw;
-    this.worldPitch = this.pitch;
-    this.moduleOriginYaw = 0;
-    this.moduleOriginPitch = 0;
     if (!this.active) return;
 
     if (kind === 'absolute') {
@@ -544,7 +454,6 @@ export class GazeAimController {
     if (kind !== 'gyro') {
       const pose = normalizedQuaternion(sensor.quaternion);
       if (!pose) return;
-      this.latestPose = pose;
       if (!this.basePose) {
         this.basePose = pose;
         this.yawOffset = this.yaw;
@@ -562,10 +471,6 @@ export class GazeAimController {
       this.pitch = followed.pitch;
       this.yawOffset = followed.yawOffset;
       this.pitchOffset = followed.pitchOffset;
-      if (!this.inModuleSpace) {
-        this.worldYaw = this.yaw;
-        this.worldPitch = this.pitch;
-      }
     } else {
       const gx = Number(sensor.x);
       const gy = Number(sensor.y);
@@ -574,35 +479,16 @@ export class GazeAimController {
       const gap = this.gyroAt === null ? 0 : now - this.gyroAt;
       const elapsed = gap > 0 && gap <= this.readingGapMs ? Math.min(gap / 1000, 0.05) : 0;
       this.gyroAt = now;
-      const dYaw = -gy * elapsed;
-      const dPitch = gx * elapsed;
-      this.worldYaw = clamp(this.worldYaw + dYaw, -Math.PI, Math.PI);
-      this.worldPitch = clamp(this.worldPitch + dPitch, -Math.PI * 0.5, Math.PI * 0.5);
-      if (this.inModuleSpace) {
-        this.yaw = clamp(
-          this.yaw + dYaw,
-          -GAZE_CONFIG.gyroMaxYawRad,
-          GAZE_CONFIG.gyroMaxYawRad,
-        );
-        this.pitch = clamp(
-          this.pitch + dPitch,
-          -GAZE_CONFIG.gyroMaxPitchRad,
-          GAZE_CONFIG.gyroMaxPitchRad,
-        );
-      } else {
-        this.worldYaw = clamp(
-          this.worldYaw,
-          -GAZE_CONFIG.gyroMaxYawRad,
-          GAZE_CONFIG.gyroMaxYawRad,
-        );
-        this.worldPitch = clamp(
-          this.worldPitch,
-          -GAZE_CONFIG.gyroMaxPitchRad,
-          GAZE_CONFIG.gyroMaxPitchRad,
-        );
-        this.yaw = this.worldYaw;
-        this.pitch = this.worldPitch;
-      }
+      this.yaw = clamp(
+        this.yaw - gy * elapsed,
+        -GAZE_CONFIG.gyroMaxYawRad,
+        GAZE_CONFIG.gyroMaxYawRad,
+      );
+      this.pitch = clamp(
+        this.pitch + gx * elapsed,
+        -GAZE_CONFIG.gyroMaxPitchRad,
+        GAZE_CONFIG.gyroMaxPitchRad,
+      );
     }
 
     this.lastReadingAt = now;
@@ -625,8 +511,6 @@ export class GazeAimController {
     const angles = cursorToAngles(this.targetX, this.targetY, this.width, this.height);
     this.yaw = angles.yaw;
     this.pitch = angles.pitch;
-    this.worldYaw = angles.yaw;
-    this.worldPitch = angles.pitch;
     this.lastReadingAt = now;
     this.callbacks.onPoseUpdate?.(this.yaw, this.pitch);
     if (this.mode !== 'active') {
@@ -636,17 +520,8 @@ export class GazeAimController {
 
   setSimulatedAngles(yawRad, pitchRad, now = this.now()) {
     if (!this.active || this.fallback) return;
-    const nextWorldYaw = clamp(Number(yawRad) || 0, -GAZE_CONFIG.gyroMaxYawRad, GAZE_CONFIG.gyroMaxYawRad);
-    const nextWorldPitch = clamp(Number(pitchRad) || 0, -GAZE_CONFIG.gyroMaxPitchRad, GAZE_CONFIG.gyroMaxPitchRad);
-    this.worldYaw = nextWorldYaw;
-    this.worldPitch = nextWorldPitch;
-    if (this.inModuleSpace) {
-      this.yaw = clamp(nextWorldYaw - this.moduleOriginYaw, -GAZE_CONFIG.gyroMaxYawRad, GAZE_CONFIG.gyroMaxYawRad);
-      this.pitch = clamp(nextWorldPitch - this.moduleOriginPitch, -GAZE_CONFIG.gyroMaxPitchRad, GAZE_CONFIG.gyroMaxPitchRad);
-    } else {
-      this.yaw = nextWorldYaw;
-      this.pitch = nextWorldPitch;
-    }
+    this.yaw = clamp(Number(yawRad) || 0, -GAZE_CONFIG.gyroMaxYawRad, GAZE_CONFIG.gyroMaxYawRad);
+    this.pitch = clamp(Number(pitchRad) || 0, -GAZE_CONFIG.gyroMaxPitchRad, GAZE_CONFIG.gyroMaxPitchRad);
     const mapped = anglesToCursor(this.yaw, this.pitch, this.width, this.height);
     this.targetX = mapped.x;
     this.targetY = mapped.y;
@@ -667,6 +542,7 @@ export class GazeAimController {
     this.focusTarget = target || null;
     this.focusSince = nextId ? now : 0;
     this.latchedId = '';
+    this.repeatCount = 0;
     this.repeatCooldownUntil = 0;
     this.callbacks.onFocusChange?.(nextId, target || null);
   }
@@ -739,6 +615,11 @@ export class GazeAimController {
     }
     this.firstFrame = false;
 
+    if (this.transitionBlockedUntil > 0 && now >= this.transitionBlockedUntil) {
+      this.transitionBlockedUntil = 0;
+    }
+    const transitionLocked = this.transitionBlockedUntil > 0 && now < this.transitionBlockedUntil;
+
     if (
       this.blockedAt
       && Math.hypot(this.x - this.blockedAt[0], this.y - this.blockedAt[1]) >= GAZE_CONFIG.moveUnlockPx
@@ -749,8 +630,9 @@ export class GazeAimController {
     const fresh = this.simulated
       ? this.lastReadingAt !== null
       : (this.lastReadingAt !== null && now - this.lastReadingAt <= this.readingGapMs);
+    const isBlocked = transitionLocked || Boolean(this.blockedAt);
 
-    const targets = interactive && fresh && !this.blockedAt
+    const targets = interactive && fresh && !isBlocked
       ? (this.callbacks.getTargets?.() || [])
       : [];
     const hit = hitTestTarget(targets, this.x, this.y);
@@ -767,17 +649,29 @@ export class GazeAimController {
           this.repeatCooldownUntil = 0;
           this.focusSince = now;
         }
+        const activeDwellMs = hit.repeatable
+          ? this.getRepeatTiming(this.repeatCount).dwellMs
+          : this.dwellMs;
         const held = Math.max(0, now - this.focusSince);
-        progress = clamp(held / this.dwellMs, 0, 1);
+        progress = clamp(held / activeDwellMs, 0, 1);
 
-        if (held >= this.dwellMs + this.confirmFrameMs) {
+        if (held >= activeDwellMs + this.confirmFrameMs) {
           if (hit.repeatable) {
-            this.repeatCooldownUntil = now + this.repeatCooldownMs;
-            this.focusSince = this.repeatCooldownUntil;
+            this.repeatCount += 1;
+            const nextTiming = this.getRepeatTiming(this.repeatCount);
+            if (nextTiming.cooldownMs > 0) {
+              this.repeatCooldownUntil = now + nextTiming.cooldownMs;
+              this.focusSince = this.repeatCooldownUntil;
+            } else {
+              this.repeatCooldownUntil = 0;
+              this.focusSince = now;
+            }
             progress = 0;
             const confirmed = this.callbacks.onConfirm?.(hit.id, hit);
             if (confirmed === false) {
               this.latchedId = hit.id;
+              this.repeatCount = 0;
+              this.repeatCooldownUntil = 0;
             }
           } else {
             this.latchedId = hit.id;
@@ -800,6 +694,7 @@ export class GazeAimController {
           && Math.abs(this.y - prev.y) < 0.65
           && Math.abs(progress - prev.progress) < 0.018
           && locked === prev.locked
+          && isBlocked === prev.blocked
           && hitId === prev.hitId
         ));
 
@@ -825,13 +720,14 @@ export class GazeAimController {
           if (hit && progress > 0) {
             drawTargetProgress(ctx, hit, progress);
           }
-          drawReticle(ctx, this.x, this.y, progress, locked);
+          drawReticle(ctx, this.x, this.y, progress, locked, isBlocked);
           this.lastDrawn = {
             visible: true,
             x: this.x,
             y: this.y,
             progress,
             locked,
+            blocked: isBlocked,
             hitId,
             barBox: hit && progress > 0 ? { x: hit.x, y: hit.y, width: hit.width, height: hit.height } : null,
           };

@@ -12,10 +12,15 @@ const pageDirectory = path.join(projectRoot, 'pages', 'index');
 const ink = readFileSync(path.join(pageDirectory, 'index.ink'), 'utf8');
 const rawSetup = ink.match(/<script setup>\s*([\s\S]*?)\s*<\/script>/)?.[1];
 assert.ok(rawSetup, 'Page <script setup> must exist');
-const setup = rawSetup.replace(
-  /import\s+wx\s+from\s+['"]wx['"];?/,
-  'const wx = new Proxy({}, { get(_, prop) { return globalThis.wx?.[prop]; } });',
-);
+const setup = rawSetup
+  .replace(
+    /import\s+wx\s+from\s+['"]wx['"];?/,
+    'const wx = new Proxy({}, { get(_, prop) { return globalThis.wx?.[prop]; } });',
+  )
+  .replace(
+    /import\s+\*\s+as\s+SpeechApi\s+from\s+['"]speech['"];?/,
+    'const SpeechApi = new Proxy({}, { get(_, prop) { return globalThis.__mockSpeechModule?.[prop] ?? globalThis[prop]; } });',
+  );
 
 const temporaryModule = path.join(pageDirectory, `.focus-test-${process.pid}.mjs`);
 writeFileSync(temporaryModule, setup, 'utf8');
@@ -117,7 +122,9 @@ test('menu and opening screens expose deterministic focus targets including cont
   const ids = page.getFocusTargets().map((t) => t.id);
   assert.ok(ids.includes('menu-control-toggle'));
   assert.ok(ids.includes('menu-tts-toggle'));
+  assert.ok(ids.includes('menu-voice-commands'));
   assert.ok(ids.includes('menu-colony-upkeep'));
+  assert.ok(ids.includes('menu-tutorial'));
   assert.ok(ids.includes('menu-exit'));
   assert.equal(ids.includes('menu-reset'), false, 'first-play unstarted menu must omit menu-reset');
   assert.match(ink, /class="menu-actions-tail"/);
@@ -708,7 +715,7 @@ test('forced colonization plays colonization CG, transitions to result, and brid
   page.clearBattleTimer();
 });
 
-test('Page centers reticle on module entry, restores console spatial pose on return, and batches setData cleanly', () => {
+test('Page batches screen transitions into single setData, skips idle hub clock setData, and keeps continuous gaze pose', () => {
   const previousOrientation = globalThis.AbsoluteOrientationSensor;
   const previousWx = globalThis.wx;
   const sensors = [];
@@ -755,55 +762,48 @@ test('Page centers reticle on module entry, restores console spatial pose on ret
     sensor.quaternion = poseQuat(0, 0);
     sensor.emit('reading');
 
-    // Enter bridge-hub for the first time -> single atomic setData & centered hub anchor
+    // Enter bridge-hub -> single atomic setData and 0.5s gaze transition delay
     setDataCalls = 0;
     page.continueFromMenu();
     assert.equal(page.data.screen, 'bridge-hub');
     assert.equal(setDataCalls, 1, 'entering bridge-hub must batch into a single setData call');
-    assert.ok(Math.abs(page._bridgeConsole.camYaw) < 0.01);
-    assert.ok(Math.abs(page._bridgeConsole.camPitch) < 0.01);
+    assert.ok(page._bridgeConsole.transitionBlockedUntil > 0, 'entering main bridge console must arm 0.5s gaze delay');
 
-    // Idle 1-second clock tick on bridge-hub must NOT spam setData when no resource harvest occurred
+    // Idle 1-second clock tick on bridge-hub must NOT spam WXML setData when no resource harvest occurred
     setDataCalls = 0;
     page.refreshFromClock();
     assert.equal(setDataCalls, 0, 'idle countdown tick on bridge-hub must avoid WXML setData');
 
-    // Look top-left at System Menu (-17° yaw, +10° pitch), then enter menu
+    // Look top-left (-17° yaw, +10° pitch), enter menu -> single setData, continuous pose preserved, cursor snapped + 0.5s delay
     sensor.quaternion = poseQuat(-17, 10);
     sensor.emit('reading');
     setDataCalls = 0;
     page.handleConsoleConfirm('bridge-hub-menu', { id: 'bridge-hub-menu', kind: 'dock', zone: 'menu' });
     assert.equal(page.data.screen, 'menu');
     assert.equal(setDataCalls, 1, 'entering menu module must batch into a single setData call');
-    assert.equal(page._gaze.x, 240, 'reticle must center horizontally on module entry');
-    assert.equal(page._gaze.y, 176, 'reticle must center vertically on module entry');
+    assert.ok(page._gaze.yaw < -0.25 && page._gaze.pitch > 0.14, 'continuous gaze pose remains intact across module entry');
+    assert.ok(page._gaze.transitionBlockedUntil > 0, 'leaving bridge-hub to another screen must arm 0.5s gaze delay');
+    assert.ok(Math.abs(page._gaze.x - page._gaze.targetX) < 1 && Math.abs(page._gaze.y - page._gaze.targetY) < 1, 'leaving bridge-hub snaps reticle to live gaze without fly-in jump');
 
-    // While inside Settings, user gaze drifts to original console's bottom-right (+18° yaw, -7° pitch)
+    // Move gaze to bottom-right (+18° yaw, -7° pitch) and return to bridge-hub -> reflects real-time pose + 0.5s delay
     sensor.quaternion = poseQuat(18, -7);
     sensor.emit('reading');
-
-    // Return to bridge-hub: restores original hub spatial space -> camera points at bottom-right!
+    setDataCalls = 0;
     page.continueFromMenu();
     assert.equal(page.data.screen, 'bridge-hub');
-    assert.ok(page._bridgeConsole.camYaw > 0.28, `expected restored console camYaw > 0.28 (right), got ${page._bridgeConsole.camYaw}`);
-    assert.ok(page._bridgeConsole.camPitch < -0.10, `expected restored console camPitch < -0.10 (down), got ${page._bridgeConsole.camPitch}`);
+    assert.equal(setDataCalls, 1, 'returning to bridge-hub must batch into a single setData call');
+    assert.ok(page._bridgeConsole.camYaw > 0.28);
+    assert.ok(page._bridgeConsole.camPitch < -0.10);
+    assert.ok(page._bridgeConsole.transitionBlockedUntil > 0, 'returning to bridge-hub must arm 0.5s gaze delay');
 
-    // Deep module nesting (bridge-hub -> bridge-left -> mail -> bridge-left -> bridge-hub) keeps original hub anchor
-    page.goBridgeZone('bridge-left');
-    assert.equal(page._gaze.x, 240);
-    assert.equal(page._gaze.y, 176);
-    page.goMail();
-    assert.equal(page._gaze.x, 240);
-    assert.equal(page._gaze.y, 176);
-    sensor.quaternion = poseQuat(-15, -6); // head now pointing at original console's bottom-left
-    sensor.emit('reading');
-    page.goBridgeZone('bridge-left');
-    assert.equal(page._gaze.x, 240);
-    assert.equal(page._gaze.y, 176);
-    page.goBridgeConsole('bridge-left');
-    assert.equal(page.data.screen, 'bridge-hub');
-    assert.ok(page._bridgeConsole.camYaw < -0.22, 'returning after deep nesting must still restore original hub anchor');
-    assert.ok(page._bridgeConsole.camPitch < -0.08);
+    // Trade screen offers are repeatable and return false when resources are insufficient
+    page.goTrade();
+    const tradeTargets = page.getCurrentGazeTargets().filter((t) => t.id.startsWith('trade-offer-'));
+    assert.ok(tradeTargets.length > 0 && tradeTargets.every((t) => t.repeatable === true));
+    page._game.resources.energy = 0;
+    page._game.resources.population = 0;
+    page._game.resources.alloy = 0;
+    assert.equal(page.tradeOffer(page.datasetEvent({ offerId: Game.TRADE_OFFERS[0].id })), false);
 
     page.stopClock = () => {};
     page.onHide();
@@ -811,5 +811,282 @@ test('Page centers reticle on module entry, restores console spatial pose on ret
     globalThis.AbsoluteOrientationSensor = previousOrientation;
     globalThis.wx = previousWx;
   }
+});
+
+test('opening tutorial plays 7 single-PNG slides with interruptible secretary TTS, lets users choose control mode on slide 2, and system menu exposes paginated voice command list', () => {
+  // Legacy started save without tutorialCompleted migrates to tutorialCompleted = true
+  const legacyStarted = Game.startGame(Game.createDefaultState(Date.now()), 'tide-3', Date.now()).state;
+  delete legacyStarted.tutorialCompleted;
+  const migrated = Game.normalizeState(legacyStarted, Date.now());
+  assert.equal(migrated.tutorialCompleted, true);
+  assert.equal(migrated.settings.controlMode, 'temple', 'default app control mode must be temple');
+
+  // Fresh save starts in default temple mode with tutorialCompleted = false
+  const page = createPage('menu', 'temple');
+  assert.equal(page._game.tutorialCompleted, false);
+  assert.equal(page._game.settings.controlMode, 'temple');
+  assert.equal(page.data.isTempleControl, true);
+  assert.equal(page.data.menuControlLabel, '操控模式：镜腿操控');
+
+  let saves = 0;
+  const spoken = [];
+  const toasts = [];
+  let stopCount = 0;
+  page.persist = () => {
+    saves += 1;
+    return true;
+  };
+  page.showToast = (msg) => {
+    toasts.push(msg);
+  };
+  page._tts = {
+    speaking: false,
+    stopLongPlayback() {
+      this.speaking = false;
+      stopCount += 1;
+    },
+    stopAll() {
+      this.speaking = false;
+      stopCount += 1;
+    },
+    speakImmediate() { return { ok: true }; },
+    async speakInterruptible(text, opts) {
+      this.speaking = true;
+      spoken.push({ text, opts });
+      return { ok: true };
+    },
+  };
+
+  // Start first-launch tutorial (fromMenu = false) in default temple mode
+  page.openTutorial({ fromMenu: false });
+  assert.equal(page.data.screen, 'tutorial');
+  assert.equal(page.data.tutorialIndex, 0);
+  assert.equal(page.data.tutorialTotal, 7);
+  assert.equal(page.data.tutorialIsControlSlide, false);
+  assert.equal(page.data.tutorialStageHeight, 260);
+  assert.equal(page.data.tutorialSlide.image, '/assets/tutorial/slide-01.png');
+  assert.equal(page._focusTargetId, 'tutorial-next');
+  assert.equal(spoken.length, 1);
+  assert.match(spoken[0].text, /英仙座/);
+
+  // Advance to slide 2 (three operation modes) -> exposes interactive mode selection & focuses current mode
+  page.nextTutorialSlide();
+  assert.equal(page.data.tutorialIndex, 1);
+  assert.equal(page.data.tutorialIsControlSlide, true);
+  assert.equal(page.data.tutorialStageHeight, 210);
+  assert.equal(page.data.tutorialSlide.image, '/assets/tutorial/slide-02.png');
+  assert.equal(spoken.length, 2);
+  assert.match(spoken[1].text, /默认镜腿操控/);
+  assert.match(spoken[1].text, /系统菜单/);
+  assert.ok(stopCount >= 2);
+  assert.equal(page._focusTargetId, 'tutorial-mode-temple', 'entering slide 2 in temple mode must default focus to mode choice');
+
+  const slide2FocusIds = page.getFocusTargets().map((t) => t.id);
+  assert.deepEqual(slide2FocusIds, [
+    'tutorial-mode-temple',
+    'tutorial-mode-gaze',
+    'tutorial-skip',
+    'tutorial-next',
+  ]);
+  const slide2GazeBoxes = page.getCurrentGazeTargets();
+  const boxTemple = slide2GazeBoxes.find((t) => t.id === 'tutorial-mode-temple');
+  const boxGaze = slide2GazeBoxes.find((t) => t.id === 'tutorial-mode-gaze');
+  const boxSkip = slide2GazeBoxes.find((t) => t.id === 'tutorial-skip');
+  const boxNext = slide2GazeBoxes.find((t) => t.id === 'tutorial-next');
+  assert.ok(boxTemple && boxGaze && boxSkip && boxNext);
+  assert.ok(boxTemple.y + boxTemple.height < boxSkip.y, 'mode picker row must sit cleanly above bottom actions');
+  assert.ok(boxTemple.x + boxTemple.width < boxGaze.x, 'temple and gaze choice buttons must sit side by side without overlap');
+
+  // Confirming temple mode on slide 2 persists and moves focus to tutorial-next
+  page.activateTargetById('tutorial-mode-temple');
+  assert.equal(page._game.settings.controlMode, 'temple');
+  assert.equal(page._focusTargetId, 'tutorial-next');
+  assert.equal(saves, 1);
+
+  // Switching to gaze mode right on slide 2 (with mock sensor) activates gaze control and updates labels
+  const previousOrientation = globalThis.AbsoluteOrientationSensor;
+  const previousWx = globalThis.wx;
+  globalThis.AbsoluteOrientationSensor = FakeOrientationSensor;
+  globalThis.wx = { createCanvasContext: () => createFakeCanvasContext() };
+  try {
+    page._lastActionExecutedAt = 0;
+    page.activateTargetById('tutorial-mode-gaze');
+    assert.equal(page._game.settings.controlMode, 'gaze');
+    assert.equal(page.data.isGazeControl, true);
+    assert.match(page.data.tutorialGazeLabel, /●/);
+    assert.match(page.data.tutorialTempleLabel, /○/);
+    assert.equal(saves, 2);
+
+    // Voice command can also switch control mode right on slide 2
+    assert.equal(page.executeVoiceText('镜腿操控'), true);
+    assert.equal(page._game.settings.controlMode, 'temple');
+    assert.equal(page.data.isTempleControl, true);
+    assert.equal(saves, 3);
+
+    // Switch back to gaze to exercise gaze dwell confirmation for remaining slides
+    assert.equal(page.executeVoiceText('视线控制'), true);
+    assert.equal(page._game.settings.controlMode, 'gaze');
+    assert.equal(saves, 4);
+
+    // Advance through all remaining slides to slide 7 (index 6) and finish -> marks tutorialCompleted and enters opening
+    for (let idx = 2; idx < 7; idx += 1) {
+      page.handleGazeConfirm('tutorial-next');
+      assert.equal(page.data.tutorialIndex, idx);
+      assert.equal(page.data.tutorialIsControlSlide, false);
+      assert.equal(page.data.tutorialStageHeight, 260);
+      assert.equal(page.data.tutorialSlide.image, `/assets/tutorial/slide-0${idx + 1}.png`);
+    }
+    assert.equal(page.data.tutorialIsLast, true);
+    assert.equal(page.data.tutorialNextLabel, '开始远征');
+    assert.match(spoken.at(-1).text, /一路顺风/);
+
+    page.handleGazeConfirm('tutorial-next');
+    assert.equal(page.data.screen, 'opening');
+    assert.equal(page._game.tutorialCompleted, true);
+    assert.equal(saves, 5);
+
+    // Replaying tutorial from System Menu and skipping returns cleanly to menu and stops TTS
+    page.goMenu();
+    page.handleGazeConfirm('menu-tutorial');
+    assert.equal(page.data.screen, 'tutorial');
+    assert.equal(page.data.tutorialFromMenu, true);
+    const stopsBeforeSkip = stopCount;
+    page.handleGazeConfirm('tutorial-skip');
+    assert.equal(page.data.screen, 'menu');
+    assert.ok(stopCount > stopsBeforeSkip);
+
+    // System Menu exposes 3-page Voice Commands reference list with wrap-around pagination
+    page.handleGazeConfirm('menu-voice-commands');
+    assert.equal(page.data.screen, 'voice-commands');
+    assert.equal(page.data.voiceCommandPageIndex, 0);
+    assert.equal(page.data.voiceCommandPageCount, 3);
+    assert.equal(page.data.voiceCommandPage.items.length, 6);
+
+    page.handleGazeConfirm('voice-help-next');
+    assert.equal(page.data.voiceCommandPageIndex, 1);
+    page.handleGazeConfirm('voice-help-next');
+    assert.equal(page.data.voiceCommandPageIndex, 2);
+    page.handleGazeConfirm('voice-help-next');
+    assert.equal(page.data.voiceCommandPageIndex, 0);
+    page.handleGazeConfirm('voice-help-prev');
+    assert.equal(page.data.voiceCommandPageIndex, 2);
+
+    // Voice command navigation back and forth works cleanly
+    page.executeVoiceText('返回');
+    assert.equal(page.data.screen, 'menu');
+    page.executeVoiceText('查看语音指令列表');
+    assert.equal(page.data.screen, 'voice-commands');
+    page.handleGazeConfirm('voice-help-back');
+    assert.equal(page.data.screen, 'menu');
+    page.stopGazeMode();
+  } finally {
+    globalThis.AbsoluteOrientationSensor = previousOrientation;
+    globalThis.wx = previousWx;
+  }
+});
+
+test('onVoiceWakeup intercepts Rokid wake words to start listening and temple mode starts voice synchronously without breaking double-tap back', () => {
+  const page = createPage('bridge-center', 'temple');
+  page._game = Game.startGame(page._game, 'tide-3', Date.now()).state;
+  page.persist = () => true;
+  const toasts = [];
+  page.showToast = (msg) => toasts.push(msg);
+
+  let stopNarrationCalls = 0;
+  page._tts = {
+    speaking: true,
+    stopLongPlayback() {
+      this.speaking = false;
+      stopNarrationCalls += 1;
+    },
+    stopAll() {
+      this.speaking = false;
+    },
+    speakImmediate() { return { ok: true }; },
+  };
+
+  let startCalls = 0;
+  let stopCalls = 0;
+  let abortCalls = 0;
+  let supported = true;
+  page._voiceListen = {
+    listening: false,
+    isSupported() { return supported; },
+    isBusy() { return this.listening; },
+    start() {
+      startCalls += 1;
+      this.listening = true;
+      return true;
+    },
+    stop() {
+      stopCalls += 1;
+      this.listening = false;
+    },
+    abort() {
+      abortCalls += 1;
+      this.listening = false;
+    },
+  };
+
+  const makeWakeEvent = (keyword) => ({
+    keyword,
+    prevented: false,
+    preventDefault() {
+      this.prevented = true;
+    },
+  });
+
+  // Saying "乐奇" intercepts host default assistant, stops TTS, and immediately starts listening
+  const wakeLeqi = makeWakeEvent('乐奇');
+  page.onVoiceWakeup(wakeLeqi);
+  assert.equal(wakeLeqi.prevented, true);
+  assert.equal(startCalls, 1);
+  assert.equal(stopNarrationCalls, 1);
+  assert.equal(page._voiceListen.listening, true);
+
+  // Repeating wakeup ("Hi Rokid" / "clickAiAssist") while already listening must NOT toggle listening off
+  const wakeAgain = makeWakeEvent('clickAiAssist');
+  page.onVoiceWakeup(wakeAgain);
+  assert.equal(wakeAgain.prevented, true);
+  assert.equal(startCalls, 1);
+  assert.equal(stopCalls, 0);
+  assert.equal(page._voiceListen.listening, true);
+
+  // Stop listening so we can test unsupported wakeup & battle protection
+  page._voiceListen.abort();
+  assert.equal(abortCalls, 1);
+
+  // If no speech recognition API is supported at all, wakeup must NOT hijack host default action
+  supported = false;
+  const wakeUnsupported = makeWakeEvent('Hi Rokid');
+  page.onVoiceWakeup(wakeUnsupported);
+  assert.equal(wakeUnsupported.prevented, false);
+  assert.equal(startCalls, 1);
+
+  // During battle cutscene, wakeup must NOT interrupt
+  supported = true;
+  page.data.screen = 'battle';
+  const wakeBattle = makeWakeEvent('乐奇');
+  page.onVoiceWakeup(wakeBattle);
+  assert.equal(wakeBattle.prevented, false);
+  assert.equal(startCalls, 1);
+
+  // Temple mode single-tap while focused on bridge-voice-listen runs synchronously inside onKeyDown (no 360ms setTimeout)
+  page.data.screen = 'bridge-center';
+  page._focusTargetId = 'bridge-voice-listen';
+  page._templeInputState = createTempleInputState();
+  const keyEvent = (code) => ({ code, preventDefault() {} });
+  page.onKeyDown(keyEvent('Enter'));
+  assert.equal(page._singleTapTimer, null, 'voice button single-tap must bypass setTimeout to preserve user-gesture gate');
+  assert.equal(startCalls, 2);
+  assert.equal(page._voiceListen.listening, true);
+  page.onKeyUp(keyEvent('Enter'));
+
+  // A second temple tap within 360ms still acts as double-tap back and aborts active listening cleanly
+  page.onKeyDown(keyEvent('Enter'));
+  assert.equal(abortCalls, 2);
+  assert.equal(page._voiceListen.listening, false);
+  assert.equal(page.data.screen, 'bridge-hub');
+  page.stopBridgeConsole();
 });
 

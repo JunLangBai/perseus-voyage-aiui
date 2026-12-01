@@ -202,25 +202,35 @@ test('BridgeConsoleController enforces anti-bounce guard, dwells to play 3D unfo
   assert.ok(ctrl.transition && ctrl.transition.kind === 'collapse');
   assert.ok(ctx.calls.some(([name]) => name === 'flush'));
 
-  // Finish collapse animation -> anti-bounce blockedPose prevents immediate bounce back into bridge-center
+  // Finish collapse animation -> 500ms transition delay prevents immediate bounce back into bridge-center
   clock += CONSOLE_CONFIG.collapseMs + 20;
   ctrl.step(clock);
   assert.equal(ctrl.transition, null);
   assert.equal(ctrl.focusedId, '');
   assert.equal(confirms.length, 0);
 
-  // Turn head left & slightly down toward Port Wing Console (01 左舷总览) -> unlocks anti-bounce and locks
+  // Turn head left & slightly down toward Port Wing Console (01 左舷总览):
+  // stays blocked during the first 500ms delay, then locks cleanly after 500ms expires
   ctrl.setGazeAngles(degToRad(-17), degToRad(-5.5));
-  for (let i = 0; i < 18; i += 1) {
-    clock += 36;
+  for (let i = 0; i < 12; i += 1) {
+    clock += 36; // 432ms < 500ms
+    ctrl.step(clock);
+  }
+  assert.equal(ctrl.focusedId, '', 'must stay blocked during the 0.5s post-collapse transition delay');
+  for (let i = 0; i < 6; i += 1) {
+    clock += 36; // reaches 648ms > 500ms
     ctrl.step(clock);
   }
   assert.equal(ctrl.focusedId, 'bridge-hub-left');
   assert.ok(focusHistory.includes('bridge-hub-left'));
   assert.equal(confirms.length, 0);
 
-  // Dwell past dwellMs + confirmFrameMs -> triggers 3D expand animation (not instant jump)
-  clock += CONSOLE_CONFIG.dwellMs + CONSOLE_CONFIG.confirmFrameMs + 20;
+  // Extended dwell: must NOT fire at old 800ms timing, confirms after CONSOLE_CONFIG.dwellMs (1100ms) + confirmFrameMs
+  assert.ok(CONSOLE_CONFIG.dwellMs >= 1050, 'console dwell should be extended past previous 800ms');
+  clock += 880;
+  ctrl.step(clock);
+  assert.equal(ctrl.transition, null, 'console must not expand at old 800ms+60ms timing');
+  clock += CONSOLE_CONFIG.dwellMs + CONSOLE_CONFIG.confirmFrameMs - 860;
   ctrl.step(clock);
   assert.ok(ctrl.transition && ctrl.transition.kind === 'expand');
   assert.equal(ctrl.transition.targetId, 'bridge-hub-left');
@@ -345,18 +355,27 @@ test('BridgeConsoleController optimizes draw calls, sleeps when idle, and avoids
   });
   controllerRef = ctrl;
 
+  // Direct entry (e.g. menu -> bridge-hub) schedules a single 500ms transition-delay wakeup (zero 30fps busy-looping)
   ctrl.start({ isGazeMode: true, initialYaw: 0, initialPitch: 0 });
-  assert.equal(scheduledCount, 0, 'settled blocked console should sleep without busy-looping timers');
+  assert.equal(scheduledCount, 1, 'direct entry should schedule a single 500ms unlock timer without busy-looping');
+  assert.equal(lastScheduledDelay, CONSOLE_CONFIG.transitionDelayMs);
+  assert.equal(ctrl.focusedId, '', 'gaze resting on center panel must not focus immediately on entry');
 
   // Tiny sensor jitter below deadband does not wake the frame loop
   ctrl.setGazeAngles(0.001, -0.001);
-  assert.equal(scheduledCount, 0, 'sub-deadband IMU noise must not wake 3D redraw loop');
+  assert.equal(scheduledCount, 1, 'sub-deadband IMU noise must not wake 3D redraw loop');
 
-  // Real head turn wakes loop and locks onto left wing
+  // Real head turn wakes loop immediately (preempting the 500ms timer), stays blocked until 500ms, then locks onto left wing
   ctrl.setGazeAngles(degToRad(-17), degToRad(-5.5));
-  assert.ok(scheduledCount > 0, 'meaningful gaze turn must wake frame loop');
-  for (let i = 0; i < 18; i += 1) {
-    clock += 33;
+  assert.ok(scheduledCount > 1, 'meaningful gaze turn must wake frame loop');
+  assert.equal(lastScheduledDelay, CONSOLE_CONFIG.mountRetryMs);
+  for (let i = 0; i < 14; i += 1) {
+    clock += 33; // 462ms < 500ms
+    ctrl.step(clock);
+  }
+  assert.equal(ctrl.focusedId, '', 'must stay blocked throughout the 500ms entry delay');
+  for (let i = 0; i < 4; i += 1) {
+    clock += 33; // 594ms > 500ms
     ctrl.step(clock);
   }
   assert.equal(ctrl.focusedId, 'bridge-hub-left');
@@ -374,4 +393,14 @@ test('BridgeConsoleController optimizes draw calls, sleeps when idle, and avoids
   assert.equal(confirmCalls, 1);
   assert.equal(ctrl.active, false);
   assert.equal(ctx.calls.filter(([name]) => name === 'flush').length, 0, 'must not flush canvas right as page unmounts it');
+
+  // Once 500ms delay passes and gaze rests on empty space, console sleeps at 0 scheduled frames
+  scheduledCount = 0;
+  ctrl.start({ isGazeMode: true, initialYaw: 0, initialPitch: degToRad(-14) });
+  assert.equal(scheduledCount, 1);
+  clock += CONSOLE_CONFIG.transitionDelayMs + 20;
+  scheduledCount = 0;
+  ctrl.step(clock);
+  assert.equal(ctrl.focusedId, '');
+  assert.equal(scheduledCount, 0, 'settled unfocused console should sleep with 0 scheduled frames');
 });

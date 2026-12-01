@@ -7,11 +7,14 @@
 
 <script setup>
 import wx from 'wx';
+import * as SpeechApi from 'speech';
 import * as Game from '../../game/engine.js';
 import {
   formatBattleResultTts,
   formatExpeditionDepartureTts,
   PLANETS,
+  TUTORIAL_SLIDES,
+  VOICE_COMMAND_PAGES,
 } from '../../game/content.js';
 import {
   clearPendingTap,
@@ -42,7 +45,7 @@ import {
   neutralSpatialPatch,
 } from '../../interaction/spatial-controller.js';
 import { CutscenePlayer } from '../../interaction/cutscene-renderer.js';
-import { VoiceTtsController } from '../../interaction/voice-tts.js';
+import { TUTORIAL_TTS_RATE, VoiceTtsController } from '../../interaction/voice-tts.js';
 import {
   parseVoiceCommand,
   VoiceListenController,
@@ -127,9 +130,9 @@ export default {
     viewportHeight: 242,
     bridgeTrackWidth: 456 * 3,
     bridgeTrackX: 0,
-    controlMode: 'gaze',
-    isGazeControl: true,
-    isTempleControl: false,
+    controlMode: 'temple',
+    isGazeControl: false,
+    isTempleControl: true,
     gazeStarting: false,
     gazeActive: false,
     gazeFallback: false,
@@ -137,8 +140,8 @@ export default {
     gazeFocusId: '',
     gazeFocusLabel: '',
     gazeMode: false,
-    gazeControlEnabled: true,
-    spatialEnabled: true,
+    gazeControlEnabled: false,
+    spatialEnabled: false,
     spatialActive: false,
     reticleLocked: false,
     bridgeTitle: '',
@@ -151,9 +154,9 @@ export default {
     menuStatus: '等待建立第一座殖民地',
     menuPrimaryLabel: '选择初始殖民地',
     menuUpkeepLabel: '殖民地维持：开启',
-    menuControlLabel: '操控模式：视线控制',
-    menuSpatialLabel: '操控模式：视线控制',
-    menuGazeLabel: '操控模式：视线控制',
+    menuControlLabel: '操控模式：镜腿操控',
+    menuSpatialLabel: '操控模式：镜腿操控',
+    menuGazeLabel: '操控模式：镜腿操控',
     menuTtsLabel: '语音播报：仅关键',
     menuRestartLabel: '开始新远征',
     ttsMode: 'critical',
@@ -207,8 +210,8 @@ export default {
     focusTargetId: '',
     focusTargetLabel: '等待操作',
     focusPosition: '0/0',
-    controlPrefix: '视线',
-    controlHelp: '转头瞄准目标 · 停留一圈确认',
+    controlPrefix: '镜腿',
+    controlHelp: '上下滑选焦 · 单击确认 · 双击返回',
     colonizeTarget: null,
     colonizeAvailable: 0,
     colonizeRequired: 0,
@@ -240,6 +243,19 @@ export default {
     toastVisible: false,
     loadNotice: '',
     completed: false,
+    tutorialIndex: 0,
+    tutorialTotal: TUTORIAL_SLIDES.length,
+    tutorialSlide: TUTORIAL_SLIDES[0],
+    tutorialIsLast: false,
+    tutorialIsControlSlide: false,
+    tutorialFromMenu: false,
+    tutorialNextLabel: `下一张 (1/${TUTORIAL_SLIDES.length})`,
+    tutorialTempleLabel: '● 镜腿操控 [当前]',
+    tutorialGazeLabel: '○ 视线控制',
+    tutorialStageHeight: 260,
+    voiceCommandPageIndex: 0,
+    voiceCommandPageCount: VOICE_COMMAND_PAGES.length,
+    voiceCommandPage: VOICE_COMMAND_PAGES[0],
   },
 
   onLoad() {
@@ -306,7 +322,11 @@ export default {
 
     this._bootTimer = setTimeout(() => {
       this._bootTimer = null;
-      this.renderAll(Date.now(), { screen: 'menu', transitionClass: 'slide-in-right' });
+      if (!this._game.started && !this._game.tutorialCompleted) {
+        this.openTutorial({ fromMenu: false });
+      } else {
+        this.renderAll(Date.now(), { screen: 'menu', transitionClass: 'slide-in-right' });
+      }
       this.syncControlModeRuntime();
     }, 650);
   },
@@ -429,8 +449,12 @@ export default {
 
   createVoiceListenController() {
     return new VoiceListenController({
+      speechModule: SpeechApi,
       onStateChange: (listening) => {
         this.setData({ voiceListening: listening });
+        if (this.data.screen === BRIDGE_HUB_SCREEN && this._bridgeConsole?.active) {
+          this._bridgeConsole.markDirty();
+        }
       },
       onTranscript: (transcript) => {
         const handled = this.executeVoiceText(transcript, 'recognition');
@@ -729,19 +753,15 @@ export default {
   notifyGazeTransition(nextScreen = this.data.screen, prevScreen = this.data.screen) {
     this.invalidateGazeTargets();
     if (this._gaze && this._gaze.active) {
-      if (nextScreen !== prevScreen) {
-        if (prevScreen === BRIDGE_HUB_SCREEN && nextScreen !== BRIDGE_HUB_SCREEN) {
-          this._gaze.saveHubAnchor();
-        }
-        if (nextScreen === BRIDGE_HUB_SCREEN) {
-          this._gaze.enterHubSpace();
-        } else if (nextScreen !== 'boot' && nextScreen !== 'battle') {
-          this._gaze.enterModuleCenter();
-        } else {
-          this._gaze.requireMove();
-        }
-      } else {
-        this._gaze.requireMove();
+      const fromHub = prevScreen === BRIDGE_HUB_SCREEN;
+      const toHub = nextScreen === BRIDGE_HUB_SCREEN;
+      this._gaze.beginTransitionDelay(this._gaze.transitionDelayMs, {
+        snapCursor: fromHub,
+      });
+      if (toHub) {
+        this._gaze.clearCanvas();
+      } else if (fromHub && nextScreen !== 'boot' && nextScreen !== 'battle') {
+        this._gaze.wake();
       }
     }
   },
@@ -833,11 +853,26 @@ export default {
     }, DOUBLE_TAP_WINDOW_MS);
   },
 
+  isVoiceFocusTarget() {
+    if (this._focusTargetId === 'bridge-voice-listen') return true;
+    if (this._focusTargetId === 'bridge-hub-secondary' && !this._game?.fleet?.expedition) {
+      return true;
+    }
+    return false;
+  },
+
+  abortActiveVoiceListen() {
+    if (this._voiceListen && (this._voiceListen.listening || this._voiceListen.isBusy?.())) {
+      this._voiceListen.abort();
+    }
+  },
+
   applyTempleIntent(intent) {
     // Strict mode separation: when gaze control is active (not fallen back),
     // temple swipes and single taps must NOT hijack focus or trigger buttons.
     if (this.isGazeControlActive()) {
       if (intent.type === 'back') {
+        this.abortActiveVoiceListen();
         this.goBack();
       }
       return;
@@ -854,10 +889,23 @@ export default {
     }
     if (intent.type === 'back' || (intent.type === 'tap' && intent.sequence === 'double')) {
       this.cancelPendingTempleTap();
+      this.abortActiveVoiceListen();
       this.goBack();
       return;
     }
     if (intent.type === 'tap' && intent.sequence === 'single') {
+      // Invoke microphone / speech recognition synchronously inside the key event when focused on the
+      // voice trigger so runtime interaction gates accept start(); a second tap within 360ms aborts & goes back.
+      if (this.isVoiceFocusTarget()) {
+        const now = Date.now();
+        const lastNativeAt = Number(this._lastNativeTapAt) || 0;
+        if (lastNativeAt && now - lastNativeAt <= KEY_AFTER_NATIVE_TAP_SUPPRESS_MS) {
+          return;
+        }
+        this._lastActionExecutedAt = now;
+        this.triggerVoiceListen({ __fromFocusAction: true, fromInteractive: true });
+        return;
+      }
       this.scheduleSingleTap();
     }
   },
@@ -893,6 +941,11 @@ export default {
     if (screen === 'planet') return `planet:${state.selectedPlanetId || ''}`;
     if (screen === 'mail-detail') return `mail-detail:${state.activeEventId || ''}`;
     if (screen === 'starfield') return `starfield:${normalizeSectorIndex(state.starfieldSector)}`;
+    if (screen === 'tutorial') {
+      const idx = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Math.floor(Number(state.tutorialIndex) || 0)));
+      const slide = TUTORIAL_SLIDES[idx] || TUTORIAL_SLIDES[0];
+      return `tutorial:${slide?.id === 'controls' ? 'controls' : 'slide'}`;
+    }
     return screen || 'boot';
   },
 
@@ -900,8 +953,14 @@ export default {
     return {
       continueFromMenu: () => this.continueFromMenu(),
       toggleControlMode: () => this.toggleControlMode(),
+      selectControlMode: ({ mode } = {}) => this.selectControlMode(this.datasetEvent({ mode })),
       cycleTtsMode: () => this.cycleTtsMode(),
+      goVoiceCommands: () => this.goVoiceCommands(),
       toggleColonyUpkeep: () => this.toggleColonyUpkeep(),
+      openTutorial: ({ fromMenu } = {}) => this.openTutorial({ fromMenu: Boolean(fromMenu) }),
+      skipTutorial: () => this.skipTutorial(),
+      nextTutorialSlide: () => this.nextTutorialSlide(),
+      stepVoiceCommandPage: ({ delta }) => this.stepVoiceCommandPage(this.datasetEvent({ delta })),
       requestReset: () => this.requestReset(),
       requestExit: () => this.requestExit(),
       startColony: ({ planetId }) => this.startColony(this.datasetEvent({ planetId })),
@@ -1100,7 +1159,7 @@ export default {
 
   setScreen(screen, direction = 'forward', extraPatch = null) {
     const prevScreen = this.data.screen;
-    if (screen !== 'mail-detail') {
+    if (screen !== 'mail-detail' && screen !== 'tutorial') {
       this.stopMailNarration();
     }
     if (screen !== 'travel' && screen !== 'battle') {
@@ -1166,6 +1225,109 @@ export default {
     this.setScreen('menu', 'back');
   },
 
+  speakTutorialSlide(index = this.data.tutorialIndex) {
+    const clamped = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Math.floor(Number(index) || 0)));
+    const slide = TUTORIAL_SLIDES[clamped];
+    if (!slide || !slide.ttsText) return;
+    this.stopMailNarration();
+    if (this._game?.settings?.ttsMode === 'off') return;
+    this.ensureTts().speakInterruptible(slide.ttsText, {
+      voice: slide.voice,
+      rate: TUTORIAL_TTS_RATE,
+      manual: true,
+    });
+  },
+
+  openTutorial(event) {
+    const isProgrammatic = Boolean(event && typeof event === 'object' && 'fromMenu' in event);
+    if (!isProgrammatic && this.shouldIgnoreNativeTap(event)) return;
+    const fromMenu = isProgrammatic
+      ? Boolean(event.fromMenu)
+      : eventDataset(event).fromMenu === 'true' || this.data.screen === 'menu';
+    this._focusTargetId = 'tutorial-next';
+    this._focusContextKey = '';
+    this.setScreen('tutorial', 'forward', {
+      tutorialIndex: 0,
+      tutorialFromMenu: fromMenu,
+    });
+    this.speakTutorialSlide(0);
+  },
+
+  nextTutorialSlide(event) {
+    if (this.shouldIgnoreNativeTap(event)) return;
+    const current = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Number(this.data.tutorialIndex) || 0));
+    if (current >= TUTORIAL_SLIDES.length - 1) {
+      this.finishTutorial({ skipped: false });
+      return;
+    }
+    const nextIdx = current + 1;
+    this.renderAll(Date.now(), {
+      tutorialIndex: nextIdx,
+      transitionClass: 'slide-in-right',
+    });
+    this.speakTutorialSlide(nextIdx);
+  },
+
+  prevTutorialSlide() {
+    const current = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Number(this.data.tutorialIndex) || 0));
+    if (current <= 0) return;
+    const prevIdx = current - 1;
+    this.renderAll(Date.now(), {
+      tutorialIndex: prevIdx,
+      transitionClass: 'slide-in-left',
+    });
+    this.speakTutorialSlide(prevIdx);
+  },
+
+  skipTutorial(event) {
+    if (this.shouldIgnoreNativeTap(event)) return;
+    this.finishTutorial({ skipped: true });
+  },
+
+  finishTutorial({ skipped = false } = {}) {
+    this.stopMailNarration();
+    const fromMenu = Boolean(this.data.tutorialFromMenu);
+    if (this._game && !this._game.tutorialCompleted) {
+      this._game = Game.setTutorialCompleted(this._game, true);
+      this.persist();
+    }
+    if (fromMenu) {
+      this.setScreen('menu', 'back', { tutorialFromMenu: false });
+      if (skipped) this.showToast('已跳过新手教程。');
+      return;
+    }
+    if (!this._game?.started) {
+      this.setScreen('opening', 'forward', { tutorialFromMenu: false });
+      this.showToast(skipped ? '已跳过教程，请选择第一颗殖民地。' : '教程完成，请选择第一颗殖民地。');
+      return;
+    }
+    this.goBridgeConsole();
+  },
+
+  goVoiceCommands(event) {
+    if (this.shouldIgnoreNativeTap(event)) return;
+    this._focusTargetId = 'voice-help-next';
+    this._focusContextKey = '';
+    this.setScreen('voice-commands', 'forward', {
+      voiceCommandPageIndex: 0,
+    });
+  },
+
+  stepVoiceCommandPage(event) {
+    if (this.shouldIgnoreNativeTap(event)) return;
+    const rawDelta = typeof event === 'number'
+      ? event
+      : Number(eventDataset(event).delta || 0);
+    const delta = rawDelta < 0 ? -1 : 1;
+    const total = VOICE_COMMAND_PAGES.length;
+    const current = Number(this.data.voiceCommandPageIndex) || 0;
+    const nextPage = ((current + delta) % total + total) % total;
+    this.renderAll(Date.now(), {
+      voiceCommandPageIndex: nextPage,
+      transitionClass: delta < 0 ? 'slide-in-left' : 'slide-in-right',
+    });
+  },
+
   toggleColonyUpkeep(event) {
     if (this.shouldIgnoreNativeTap(event)) return;
     const enabled = !this._game.settings.colonyUpkeepEnabled;
@@ -1177,16 +1339,20 @@ export default {
       : '殖民地日常维持已关闭。');
   },
 
-  toggleControlMode(event) {
-    if (this.shouldIgnoreNativeTap(event)) return;
+  applyControlMode(rawMode, { fromTutorial = false } = {}) {
     this.cancelPendingTempleTap();
-    const currentMode = resolveControlMode(this._game);
-    const nextMode = currentMode === 'gaze' ? 'temple' : 'gaze';
-    this._game = Game.setControlMode(this._game, nextMode);
+    const targetMode = rawMode === 'gaze' || rawMode === 'spatial' ? 'gaze' : 'temple';
+    const prevMode = resolveControlMode(this._game);
+    const onControlSlide = fromTutorial
+      || (this.data.screen === 'tutorial' && Boolean(this.data.tutorialIsControlSlide));
+    this._game = Game.setControlMode(this._game, targetMode);
     this.persist();
 
-    if (nextMode === 'temple') {
+    if (targetMode === 'temple') {
       this.stopGazeMode();
+      if (onControlSlide) {
+        this._focusTargetId = 'tutorial-next';
+      }
       this.renderAll(Date.now(), {
         ...neutralSpatialPatch(),
         gazeStarting: false,
@@ -1195,16 +1361,46 @@ export default {
         gazeFocusLabel: '',
       });
       this.syncBridgeConsoleRuntime();
-      this.showToast('已切换为镜腿操控：全程由镜腿上下滑与单击操作。');
-      return;
+      this.showToast(onControlSlide
+        ? '已选定镜腿操控（语音指令随时可用），可继续下一张。'
+        : '已切换为镜腿操控：全程由镜腿上下滑与单击操作。');
+      return true;
     }
 
-    const started = this.syncControlModeRuntime();
+    const started = prevMode === 'gaze' && this._gaze?.active && !this._gaze?.fallback
+      ? true
+      : this.syncControlModeRuntime();
+    if (!started && onControlSlide) {
+      this._focusTargetId = 'tutorial-next';
+    }
     this.renderAll();
     this.syncBridgeConsoleRuntime();
-    this.showToast(started
-      ? '已切换为视线控制：转头瞄准目标停留一圈即可确认。'
-      : '当前设备无可用传感器，暂由镜腿操控接管。');
+    if (started) {
+      this.showToast(onControlSlide
+        ? (prevMode === 'gaze'
+          ? '当前已为视线控制（语音指令随时可用），注视「下一张」继续。'
+          : '已选定视线控制（语音指令随时可用），转头瞄准「下一张」继续。')
+        : '已切换为视线控制：转头瞄准目标停留一圈即可确认。');
+    } else {
+      this.showToast('当前设备无可用传感器，暂由镜腿操控接管。');
+    }
+    return started;
+  },
+
+  selectControlMode(event) {
+    const isString = typeof event === 'string';
+    if (!isString && this.shouldIgnoreNativeTap(event)) return false;
+    const rawMode = isString ? event : eventDataset(event).mode;
+    return this.applyControlMode(rawMode, {
+      fromTutorial: this.data.screen === 'tutorial',
+    });
+  },
+
+  toggleControlMode(event) {
+    if (this.shouldIgnoreNativeTap(event)) return false;
+    const currentMode = resolveControlMode(this._game);
+    const nextMode = currentMode === 'gaze' ? 'temple' : 'gaze';
+    return this.applyControlMode(nextMode);
   },
 
   toggleSpatialMode(event) {
@@ -1249,22 +1445,30 @@ export default {
   },
 
   triggerVoiceListen(event) {
-    if (this.shouldIgnoreNativeTap(event)) return;
+    const fromWakeup = Boolean(event?.fromWakeup);
+    const fromInteractive = Boolean(event?.fromInteractive);
+    if (!fromWakeup && !fromInteractive && this.shouldIgnoreNativeTap(event)) return false;
     if (this._game?.settings?.voiceListenEnabled === false) {
       this.showToast('语音监听已关闭，可使用当前操控模式或唤醒词。');
-      return;
+      return false;
     }
     const listener = this.ensureVoiceListen();
     if (listener.listening) {
-      listener.stop();
+      if (fromWakeup) {
+        this.showToast('正在聆听，请说出指令...');
+        return true;
+      }
+      listener.stop({ reason: 'manual' });
       this.showToast('已停止语音聆听。');
-      return;
+      return false;
     }
     this.stopMailNarration();
     const started = listener.start();
     if (started) {
       this.showToast('请说出指令（最长 6 秒）...');
+      return true;
     }
+    return false;
   },
 
   renderAll(now = Date.now(), extraPatch = null) {
@@ -1707,16 +1911,17 @@ export default {
   },
 
   adjustInvestment(event) {
-    if (this.shouldIgnoreNativeTap(event)) return;
+    if (this.shouldIgnoreNativeTap(event)) return false;
     const delta = Number(eventDataset(event).delta || 0);
     const max = Game.getMaxInvestment(this._game);
     const next = Game.adjustExpeditionInvestment(this.data.investment, delta, max);
     if (next === this.data.investment) {
       this.showToast(delta < 0 ? '已达到最低投入。' : '已达到可用舰船上限。');
-      return;
+      return false;
     }
     this.setData({ investment: next });
     this.renderAll();
+    return true;
   },
 
   confirmExpedition(event) {
@@ -1884,17 +2089,18 @@ export default {
   },
 
   tradeOffer(event) {
-    if (this.shouldIgnoreNativeTap(event)) return;
+    if (this.shouldIgnoreNativeTap(event)) return false;
     const offerId = eventDataset(event).offerId;
     const result = Game.tradeResources(this._game, offerId);
     if (!result.ok) {
       this.showToast(result.message);
-      return;
+      return false;
     }
     this._game = result.state;
     this.persist();
     this.renderAll();
     this.showToast(result.message);
+    return true;
   },
 
   returnColony(event) {
@@ -1931,9 +2137,8 @@ export default {
     this.stopBridgeConsole({ skipClear: true });
     this.stopCutscene();
     this.clearBattleTimer();
-    this._game = Game.createDefaultState(Date.now());
+    this._game = Game.setTutorialCompleted(Game.createDefaultState(Date.now()), true);
     this._selectedResult = null;
-    this._gaze?.resetHubAnchor?.();
     this.notifyGazeTransition('opening', prevScreen);
     this._resumeScreen = 'opening';
     this.renderAll(Date.now(), {
@@ -1968,6 +2173,14 @@ export default {
     const screen = this.data.screen;
     if (screen === 'boot' || screen === 'menu' || screen === 'battle') return;
     this.stopMailNarration();
+    if (screen === 'tutorial') {
+      this.skipTutorial();
+      return;
+    }
+    if (screen === 'voice-commands') {
+      this.setScreen('menu', 'back');
+      return;
+    }
     if (screen === 'mail-detail') {
       this.notifyGazeTransition('mail', screen);
       this.renderAll(Date.now(), {
@@ -2054,6 +2267,35 @@ export default {
     }
     const fromVoiceCommand = true;
 
+    if (command.type === 'tutorial-skip') {
+      if (this.data.screen === 'tutorial') {
+        this.skipTutorial();
+        return true;
+      }
+      return false;
+    }
+    if (command.type === 'page-next') {
+      if (this.data.screen === 'tutorial') {
+        this.nextTutorialSlide();
+        return true;
+      }
+      if (this.data.screen === 'voice-commands') {
+        this.stepVoiceCommandPage(1);
+        return true;
+      }
+      return false;
+    }
+    if (command.type === 'page-prev') {
+      if (this.data.screen === 'tutorial') {
+        this.prevTutorialSlide();
+        return true;
+      }
+      if (this.data.screen === 'voice-commands') {
+        this.stepVoiceCommandPage(-1);
+        return true;
+      }
+      return false;
+    }
     if (command.type === 'tts-stop') {
       this.stopMailNarration();
       this.showToast('已停止朗读。');
@@ -2180,9 +2422,28 @@ export default {
       this.goMail();
       return true;
     }
+    if (command.type === 'nav-voice-commands') {
+      this.stopMailNarration();
+      this.goVoiceCommands();
+      return true;
+    }
+    if (command.type === 'nav-tutorial') {
+      this.openTutorial({ fromMenu: this.data.screen === 'menu' || Boolean(this._game?.started) });
+      return true;
+    }
     if (command.type === 'nav-menu') {
       this.stopMailNarration();
       this.goMenu();
+      return true;
+    }
+    if (command.type === 'set-control-mode') {
+      this.applyControlMode(command.mode, {
+        fromTutorial: this.data.screen === 'tutorial',
+      });
+      return true;
+    }
+    if (command.type === 'toggle-control-mode') {
+      this.toggleControlMode();
       return true;
     }
     if (command.type === 'recenter') {
@@ -2202,11 +2463,48 @@ export default {
   },
 
   onVoiceWakeup(event) {
+    const screen = this.data.screen;
     const parts = [event?.text, event?.keyword];
     if (event?.detail) parts.push(event.detail.text, event.detail.keyword);
-    const text = parts.filter(Boolean).join(' ');
-    const handled = this.executeVoiceText(text);
-    if (handled && event?.preventDefault) event.preventDefault();
+    const text = parts.filter(Boolean).join(' ').trim();
+
+    // Protect non-skippable boot & battle cutscenes
+    if (screen === 'boot' || screen === 'battle') {
+      return;
+    }
+
+    // Direct command payload (one-shot wakeup+ASR or simulator/test injection)
+    if (text) {
+      const parsed = parseVoiceCommand(text, {
+        screen,
+        activeEvent: this.data.activeEvent,
+      });
+      if (parsed && parsed.type !== 'blocked-battle') {
+        const handled = this.executeVoiceText(text);
+        if (handled) {
+          event?.preventDefault?.();
+          return;
+        }
+      }
+    }
+
+    // Standard Rokid AIUI wakeup ("乐奇", "Hi Rokid", "clickAiAssist", etc.):
+    // event.keyword carries only the wake word, NOT the spoken command —
+    // intercept host default assistant and synchronously start listening for the game command.
+    if (this._game?.settings?.voiceListenEnabled === false) {
+      return;
+    }
+    const listener = this.ensureVoiceListen();
+    const canListen = typeof listener.isSupported === 'function'
+      ? listener.isSupported()
+      : true;
+    if (!canListen) {
+      return;
+    }
+
+    console?.info?.('[PerseusVoyage][Voice] onVoiceWakeup -> start listening:', text || '(wakeup)');
+    event?.preventDefault?.();
+    this.triggerVoiceListen({ fromWakeup: true, __fromFocusAction: true });
   },
 };
 </script>
@@ -2267,8 +2565,14 @@ export default {
           <button class="action-button menu-btn quiet {{focusTargetId == 'menu-tts-toggle' ? 'focused' : ''}}" bindtap="cycleTtsMode">
             <text>{{focusTargetId == 'menu-tts-toggle' ? '▶ ' : ''}}{{menuTtsLabel}}</text>
           </button>
+          <button class="action-button menu-btn quiet {{focusTargetId == 'menu-voice-commands' ? 'focused' : ''}}" bindtap="goVoiceCommands">
+            <text>{{focusTargetId == 'menu-voice-commands' ? '▶ ' : ''}}语音指令列表</text>
+          </button>
           <button class="action-button menu-btn quiet {{focusTargetId == 'menu-colony-upkeep' ? 'focused' : ''}}" bindtap="toggleColonyUpkeep">
             <text>{{focusTargetId == 'menu-colony-upkeep' ? '▶ ' : ''}}{{menuUpkeepLabel}}</text>
+          </button>
+          <button class="action-button menu-btn quiet {{focusTargetId == 'menu-tutorial' ? 'focused' : ''}}" data-from-menu="true" bindtap="openTutorial">
+            <text>{{focusTargetId == 'menu-tutorial' ? '▶ ' : ''}}新手教程</text>
           </button>
         </view>
         <view ink:if="{{menuStarted}}" class="menu-actions-tail">
@@ -2282,6 +2586,62 @@ export default {
         <button ink:if="{{menuStarted == false}}" class="action-button menu-exit-solo quiet {{focusTargetId == 'menu-exit' ? 'focused' : ''}}" bindtap="requestExit">
           <text>{{focusTargetId == 'menu-exit' ? '▶ ' : ''}}退出游戏</text>
         </button>
+      </view>
+
+      <!-- Opening Tutorial Screen (Single Pre-Rendered Monochrome-Green PNG + Synced Voice Narration) -->
+      <view ink:if="{{screen == 'tutorial'}}" class="screen screen-fill {{transitionClass}}" style="height: {{viewportHeight}}px;">
+        <view class="tutorial-stage" style="height: {{tutorialStageHeight}}px;">
+          <image class="tutorial-slide-img" src="{{tutorialSlide.image}}" mode="aspectFit"></image>
+        </view>
+        <view ink:if="{{tutorialIsControlSlide}}" class="tutorial-mode-row">
+          <button
+            class="action-button tutorial-mode-btn {{controlMode == 'temple' ? 'primary selected' : 'quiet'}} {{focusTargetId == 'tutorial-mode-temple' ? 'focused' : ''}}"
+            data-mode="temple"
+            bindtap="selectControlMode"
+          >
+            <text>{{focusTargetId == 'tutorial-mode-temple' ? '▶ ' : ''}}{{tutorialTempleLabel}}</text>
+          </button>
+          <button
+            class="action-button tutorial-mode-btn {{controlMode == 'gaze' ? 'primary selected' : 'quiet'}} {{focusTargetId == 'tutorial-mode-gaze' ? 'focused' : ''}}"
+            data-mode="gaze"
+            bindtap="selectControlMode"
+          >
+            <text>{{focusTargetId == 'tutorial-mode-gaze' ? '▶ ' : ''}}{{tutorialGazeLabel}}</text>
+          </button>
+        </view>
+        <view class="screen-bottom-actions dual">
+          <button class="action-button bottom-btn quiet {{focusTargetId == 'tutorial-skip' ? 'focused' : ''}}" bindtap="skipTutorial">
+            <text>{{focusTargetId == 'tutorial-skip' ? '▶ ' : ''}}全部跳过</text>
+          </button>
+          <button class="action-button bottom-btn primary {{focusTargetId == 'tutorial-next' ? 'focused' : ''}}" bindtap="nextTutorialSlide">
+            <text>{{focusTargetId == 'tutorial-next' ? '▶ ' : ''}}{{tutorialNextLabel}}</text>
+          </button>
+        </view>
+      </view>
+
+      <!-- Voice Commands Reference Screen (3-Page Paginated Open List) -->
+      <view ink:if="{{screen == 'voice-commands'}}" class="screen screen-fill {{transitionClass}}" style="height: {{viewportHeight}}px;">
+        <view class="screen-head">
+          <text class="screen-title">语音指令 · {{voiceCommandPage.title}}</text>
+          <text class="screen-kicker">{{voiceCommandPage.kicker}}</text>
+        </view>
+        <view class="voice-help-list">
+          <view ink:for="{{voiceCommandPage.items}}" class="voice-help-row">
+            <text class="voice-help-cmd">{{item.cmd}}</text>
+            <text class="voice-help-desc">{{item.desc}}</text>
+          </view>
+        </view>
+        <view class="screen-bottom-actions triple">
+          <button class="action-button bottom-btn quiet {{focusTargetId == 'voice-help-prev' ? 'focused' : ''}}" data-delta="-1" bindtap="stepVoiceCommandPage">
+            <text>{{focusTargetId == 'voice-help-prev' ? '▶ ' : ''}}◄ 上一页</text>
+          </button>
+          <button class="action-button bottom-btn quiet {{focusTargetId == 'voice-help-back' ? 'focused' : ''}}" bindtap="goMenu">
+            <text>{{focusTargetId == 'voice-help-back' ? '▶ ' : ''}}返回菜单</text>
+          </button>
+          <button class="action-button bottom-btn primary {{focusTargetId == 'voice-help-next' ? 'focused' : ''}}" data-delta="1" bindtap="stepVoiceCommandPage">
+            <text>{{focusTargetId == 'voice-help-next' ? '▶ ' : ''}}下一页 ►</text>
+          </button>
+        </view>
       </view>
 
       <view ink:if="{{screen == 'opening'}}" class="screen screen-fill {{transitionClass}}" style="height: {{viewportHeight}}px;">

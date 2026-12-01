@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   anglesToCursor,
   applySoftEdgeFollow,
+  computeRepeatTiming,
   cursorToAngles,
   GAZE_CONFIG,
   referenceQuaternionForAngles,
@@ -283,14 +284,171 @@ test('GazeAimController requires movement after transition, dwells full circle t
   assert.deepEqual(confirms, ['btn-a', 'btn-plus']);
 
   // Pass cooldown + another dwell cycle -> triggers second repeat
-  clock += GAZE_CONFIG.repeatCooldownMs + 10;
+  const secondTiming = ctrl.getRepeatTiming(1);
+  clock += secondTiming.cooldownMs + 10;
   ctrl.step(clock);
-  clock += GAZE_CONFIG.dwellMs + GAZE_CONFIG.confirmFrameMs + 20;
+  clock += secondTiming.dwellMs + GAZE_CONFIG.confirmFrameMs + 20;
   ctrl.step(clock);
   assert.deepEqual(confirms, ['btn-a', 'btn-plus', 'btn-plus']);
 
   assert.equal(hitTestTarget(targets, 100, 140)?.id, 'btn-a');
   assert.equal(hitTestTarget(targets, 10, 10), null);
+});
+
+test('extended normal button dwell and progressive repeat acceleration ramp from normal speed to gently faster cap', () => {
+  assert.ok(GAZE_CONFIG.dwellMs >= 1150, 'normal button dwell should be extended past previous 850ms');
+  assert.equal(GAZE_CONFIG.transitionDelayMs, 500);
+
+  // Verify pure progressive ramp curve
+  const t0 = computeRepeatTiming(0);
+  const t1 = computeRepeatTiming(1);
+  const t2 = computeRepeatTiming(2);
+  const t3 = computeRepeatTiming(3);
+  const t4 = computeRepeatTiming(4);
+  const t5 = computeRepeatTiming(5);
+  const t8 = computeRepeatTiming(8);
+  assert.equal(t0.dwellMs, GAZE_CONFIG.dwellMs);
+  assert.equal(t0.cooldownMs, 0);
+  const totals = [t0, t1, t2, t3, t4, t5].map((t) => t.cooldownMs + t.dwellMs);
+  for (let i = 1; i < totals.length; i += 1) {
+    assert.ok(totals[i] < totals[i - 1], `repeat step ${i} total cycle must strictly accelerate`);
+  }
+  assert.equal(t5.dwellMs, GAZE_CONFIG.repeatMinDwellMs);
+  assert.equal(t5.cooldownMs, GAZE_CONFIG.repeatMinCooldownMs);
+  assert.deepEqual(t8, t5, 'acceleration must cap at the gentle cruise floor');
+
+  let clock = 4000;
+  const ctx = createFakeCanvasContext();
+  const confirmTimes = [];
+  const targets = [
+    { id: 'btn-normal', x: 40, y: 120, width: 120, height: 48, label: '普通按钮' },
+    { id: 'bridge-right-build', x: 280, y: 120, width: 140, height: 48, label: '建造 20 艘舰船', repeatable: true },
+  ];
+
+  const ctrl = new GazeAimController({
+    width: 480,
+    height: 352,
+    now: () => clock,
+    scheduleFrame: () => ({ id: 1 }),
+    cancelFrame: () => {},
+    createCanvas: () => ctx,
+    getTargets: () => targets,
+    onConfirm: (id) => {
+      confirmTimes.push({ id, at: clock });
+      return true;
+    },
+  });
+
+  ctrl.start({ simulated: true });
+  // Normal button must NOT confirm at old 850ms duration
+  ctrl.setSimulatedCursor(100, 144, clock);
+  for (let i = 0; i < 15; i += 1) {
+    clock += 16;
+    ctrl.step(clock);
+  }
+  assert.equal(ctrl.focusId, 'btn-normal');
+  const normalFocusStart = ctrl.focusSince;
+  clock = normalFocusStart + 950;
+  ctrl.step(clock);
+  assert.equal(confirmTimes.length, 0, 'normal button must not fire at old 850ms+80ms timing');
+  clock = normalFocusStart + GAZE_CONFIG.dwellMs + GAZE_CONFIG.confirmFrameMs + 5;
+  ctrl.step(clock);
+  assert.equal(confirmTimes.length, 1);
+  assert.equal(confirmTimes[0].id, 'btn-normal');
+
+  // Repeatable build button: 1st click takes full normal button duration, then gradually accelerates
+  confirmTimes.length = 0;
+  ctrl.setSimulatedCursor(350, 144, clock);
+  for (let i = 0; i < 18; i += 1) {
+    clock += 16;
+    ctrl.step(clock);
+  }
+  assert.equal(ctrl.focusId, 'bridge-right-build');
+  assert.equal(ctrl.repeatCount, 0);
+
+  // At 1050ms, 1st click on repeatable button has NOT fired yet (matches normal button duration)
+  const buildFocusStart = ctrl.focusSince;
+  clock = buildFocusStart + 1050;
+  ctrl.step(clock);
+  assert.equal(confirmTimes.length, 0, '1st trigger of repeatable button must use full normal dwell duration');
+
+  // Drive frame-by-frame at 20ms to measure actual consecutive intervals across 7 triggers
+  while (confirmTimes.length < 7) {
+    clock += 20;
+    ctrl.step(clock);
+  }
+  const intervals = [];
+  for (let i = 1; i < confirmTimes.length; i += 1) {
+    intervals.push(confirmTimes[i].at - confirmTimes[i - 1].at);
+  }
+  // Intervals gradually shorten across early repeats and stabilize at the slightly faster cruise speed
+  assert.ok(intervals[0] > intervals[2], 'consecutive clicks must gradually accelerate');
+  assert.ok(intervals[2] > intervals[4], 'acceleration continues smoothly across repeats');
+  assert.ok(Math.abs(intervals[5] - intervals[4]) <= 40, 'cruise speed stabilizes at the gentle floor');
+  assert.ok(intervals[5] >= 840 && intervals[5] <= 980, `capped cruise interval should be gently faster (~900ms), got ${intervals[5]}`);
+
+  // Looking away resets acceleration back to 0 (normal button speed on re-entry)
+  ctrl.setSimulatedCursor(240, 20, clock);
+  for (let i = 0; i < 18; i += 1) {
+    clock += 16;
+    ctrl.step(clock);
+  }
+  assert.equal(ctrl.focusId, '');
+  assert.equal(ctrl.repeatCount, 0);
+});
+
+test('GazeAimController enforces 0.5s transition delay and snaps stale cursor when returning from external canvas', () => {
+  let clock = 8000;
+  const ctx = createFakeCanvasContext();
+  const confirms = [];
+  let onHub = true;
+  const targets = [
+    { id: 'menu-continue', x: 12, y: 114, width: 224, height: 44, label: '继续远征' },
+  ];
+
+  const ctrl = new GazeAimController({
+    width: 480,
+    height: 352,
+    now: () => clock,
+    scheduleFrame: () => ({ id: 1 }),
+    cancelFrame: () => {},
+    createCanvas: () => ctx,
+    isExternalCanvas: () => onHub,
+    getTargets: () => targets,
+    onConfirm: (id) => confirms.push(id),
+  });
+
+  ctrl.start({ simulated: true });
+  // While on 3D bridge hub, live gaze targets top-left (100, 136), directly over menu-continue
+  ctrl.setSimulatedCursor(100, 136, clock);
+  ctrl.step(clock);
+  assert.equal(ctrl.x, 240, 'cursor stays parked while external 3D hub owns canvas');
+
+  // Switch from bridge-hub to menu: snapCursor aligns reticle to live gaze and enforces full 500ms delay
+  onHub = false;
+  ctrl.beginTransitionDelay(GAZE_CONFIG.transitionDelayMs, { snapCursor: true, now: clock });
+  assert.equal(ctrl.x, 100);
+  assert.equal(ctrl.y, 136);
+
+  // Even with gaze directly on menu-continue (and moving slightly within it), must stay blocked for full 500ms
+  for (const dt of [0, 100, 250, 480]) {
+    ctrl.setSimulatedCursor(100 + (dt > 100 ? 18 : 0), 136, clock + dt);
+    ctrl.step(clock + dt);
+    assert.equal(ctrl.focusId, '', `must not enter focus/click state at +${dt}ms`);
+    assert.equal(confirms.length, 0);
+  }
+
+  // Right after 500ms, focus unlocks and dwell starts fresh from 0%
+  clock += 510;
+  ctrl.step(clock);
+  assert.equal(ctrl.focusId, 'menu-continue');
+  assert.equal(ctrl.focusSince, clock);
+  assert.equal(confirms.length, 0);
+
+  // Requires full extended dwell AFTER the 500ms delay to confirm
+  clock += GAZE_CONFIG.dwellMs + GAZE_CONFIG.confirmFrameMs + 10;
+  ctrl.step(clock);
+  assert.deepEqual(confirms, ['menu-continue']);
 });
 
 test('GazeAimController latches repeatable target when onConfirm returns false and skips redundant stationary flushes', () => {
@@ -327,11 +485,13 @@ test('GazeAimController latches repeatable target when onConfirm returns false a
   assert.equal(builds, 1);
 
   // 2nd repeat confirm returns false -> latches cleanly
-  clock += GAZE_CONFIG.repeatCooldownMs + 10;
+  const secondTiming = ctrl.getRepeatTiming(1);
+  clock += secondTiming.cooldownMs + 10;
   ctrl.step(clock);
-  clock += GAZE_CONFIG.dwellMs + GAZE_CONFIG.confirmFrameMs + 20;
+  clock += secondTiming.dwellMs + GAZE_CONFIG.confirmFrameMs + 20;
   ctrl.step(clock);
   assert.equal(builds, 2);
+  assert.equal(ctrl.repeatCount, 0);
 
   // Staying on button after latch must NOT spam confirms or Canvas flushes
   const flushesBefore = ctx.calls.filter(([name]) => name === 'flush').length;
@@ -375,8 +535,7 @@ function yawPitchQuaternion(yawDeg, pitchDeg) {
   return multiplyQuat(qYaw, qPitch);
 }
 
-test('GazeAimController centers reticle on module entry and restores original hub spatial space on return (quaternion + gyro + simulated)', () => {
-  // 1. Quaternion sensor path: look top-left -> enter Settings (centered!) -> shift head to bottom-right -> return to console (bottom-right!)
+test('GazeAimController throttles external-canvas watchdog to 240ms, wakes immediately on 2D return, and preserves continuous spatial pose', () => {
   let clock = 1000;
   const createdSensors = [];
   const delays = [];
@@ -408,122 +567,27 @@ test('GazeAimController centers reticle on module entry and restores original hu
   const sensor = createdSensors[0];
   sensor.hasReading = true;
 
-  // Establish initial hub origin facing straight ahead (0°, 0°)
+  // Initial pose at forward center (0°, 0°)
   sensor.quaternion = yawPitchQuaternion(0, 0);
   sensor.emit('reading');
-  ctrl.enterHubSpace();
   assert.ok(Math.abs(ctrl.yaw) < 0.01 && Math.abs(ctrl.pitch) < 0.01);
 
-  // External canvas watchdog throttles to low frequency (240ms) to avoid 30Hz timer contention
+  // While external 3D console owns canvas, 2D controller throttles to 240ms watchdog
   ctrl.step(clock);
   assert.equal(delays[delays.length - 1], 240);
 
-  // User looks at top-left Settings pod (-17° yaw, +10° pitch)
+  // Turn head to top-left (-17° yaw, +10° pitch): continuous pose stays intact across module entry
   sensor.quaternion = yawPitchQuaternion(-17, 10);
   clock += 33;
   sensor.emit('reading');
   assert.ok(degrees(ctrl.yaw) < -15 && degrees(ctrl.pitch) > 8);
 
-  // Enter Settings module: save hub anchor, center reticle at (240, 176), and wake immediately (0ms)
+  // Leaving 3D hub calls requireMove() + wake() -> 0ms immediate resume without overriding pose
   onHub = false;
-  ctrl.saveHubAnchor();
-  ctrl.enterModuleCenter();
-  assert.equal(ctrl.x, 240);
-  assert.equal(ctrl.y, 176);
-  assert.equal(ctrl.yaw, 0);
-  assert.equal(ctrl.pitch, 0);
-  assert.equal(delays[delays.length - 1], 0, 'entering module must wake gaze loop immediately');
-
-  // Even while head is still physically at top-left (-17°, +10°), reticle stays dead-center in Settings!
-  clock += 33;
-  sensor.emit('reading');
-  assert.ok(Math.abs(ctrl.targetX - 240) < 1 && Math.abs(ctrl.targetY - 176) < 1);
-
-  // While operating inside Settings, user's gaze shifts toward the original console's bottom-right (+18° yaw, -7° pitch)
-  sensor.quaternion = yawPitchQuaternion(18, -7);
-  clock += 33;
-  sensor.emit('reading');
-
-  // Navigating to a nested sub-module re-centers again WITHOUT overwriting saved hubAnchor
-  ctrl.enterModuleCenter();
-  assert.equal(ctrl.x, 240);
-  assert.equal(ctrl.y, 176);
-
-  // Return to main console: restores original hub space -> user is looking at bottom-right (+18°, -7°)!
-  onHub = true;
-  ctrl.enterHubSpace();
-  assert.ok(Math.abs(degrees(ctrl.yaw) - 18) < 1.2, `expected restored hub yaw ~+18°, got ${degrees(ctrl.yaw).toFixed(2)}°`);
-  assert.ok(Math.abs(degrees(ctrl.pitch) + 7) < 1.2, `expected restored hub pitch ~-7°, got ${degrees(ctrl.pitch).toFixed(2)}°`);
+  ctrl.requireMove();
+  ctrl.wake();
+  assert.equal(delays[delays.length - 1], 0, 'leaving external canvas must wake 2D gaze loop immediately');
+  assert.ok(degrees(ctrl.yaw) < -15 && degrees(ctrl.pitch) > 8, 'continuous gaze angles remain preserved');
   ctrl.stop();
-
-  // 2. Simulated angles path (preview yaw/pitch sliders): same behavior
-  const simCtrl = new GazeAimController({
-    width: 480,
-    height: 352,
-    now: () => clock,
-    scheduleFrame: () => ({ id: 1 }),
-    cancelFrame: () => {},
-    createCanvas: () => ctx,
-  });
-  simCtrl.start({ simulated: true });
-  simCtrl.enterHubSpace();
-  simCtrl.setSimulatedAngles(radians(-17), radians(10), clock);
-  simCtrl.saveHubAnchor();
-  simCtrl.enterModuleCenter();
-  assert.equal(simCtrl.x, 240);
-  assert.equal(simCtrl.y, 176);
-  // Shift simulated world pose to bottom-right (+18°, -7°) while inside module
-  simCtrl.setSimulatedAngles(radians(18), radians(-7), clock + 33);
-  simCtrl.enterHubSpace();
-  assert.ok(Math.abs(degrees(simCtrl.yaw) - 18) < 0.5);
-  assert.ok(Math.abs(degrees(simCtrl.pitch) + 7) < 0.5);
-  simCtrl.stop();
-
-  // 3. Gyroscope fallback path: tracks continuous world angle across module center & hub restore
-  const gyros = [];
-  const gyroCtrl = new GazeAimController({
-    env: {
-      Gyroscope: class extends FakeSensor {
-        constructor(opts) {
-          super(opts);
-          gyros.push(this);
-        }
-      },
-    },
-    width: 480,
-    height: 352,
-    now: () => clock,
-    scheduleFrame: () => ({ id: 1 }),
-    cancelFrame: () => {},
-    createCanvas: () => ctx,
-  });
-  gyroCtrl.start();
-  const gyro = gyros[0];
-  gyro.hasReading = true;
-  gyro.emit('reading');
-  gyroCtrl.enterHubSpace();
-  // Turn left & up on hub: gy > 0 decreases yaw (left), gx > 0 increases pitch (up)
-  gyro.y = 4.0;
-  gyro.x = 2.0;
-  for (let i = 0; i < 2; i += 1) {
-    clock += 40;
-    gyro.emit('reading');
-  }
-  assert.ok(gyroCtrl.yaw < -0.25 && gyroCtrl.pitch > 0.10);
-  gyroCtrl.saveHubAnchor();
-  gyroCtrl.enterModuleCenter();
-  assert.equal(gyroCtrl.yaw, 0);
-  assert.equal(gyroCtrl.pitch, 0);
-  // Rotate right & down inside module past center into original console's bottom-right
-  gyro.y = -6.0;
-  gyro.x = -3.0;
-  for (let i = 0; i < 3; i += 1) {
-    clock += 40;
-    gyro.emit('reading');
-  }
-  gyroCtrl.enterHubSpace();
-  assert.ok(gyroCtrl.yaw > 0.25, `gyro restored hub yaw should be right (>0.25), got ${gyroCtrl.yaw}`);
-  assert.ok(gyroCtrl.pitch < -0.10, `gyro restored hub pitch should be down (<-0.10), got ${gyroCtrl.pitch}`);
-  gyroCtrl.stop();
 });
 

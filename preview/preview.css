@@ -165,3 +165,56 @@ body {
 .preview-wrap .app-shell .viewport::-webkit-scrollbar {
   width: 0;
 }
+
+.preview-wrap .tutorial-slide-img {
+  object-fit: contain;
+}
+
+.capture-bar {
+  width: 480px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  box-sizing: border-box;
+  border: 1px solid rgba(64, 255, 94, 0.32);
+  border-radius: 6px;
+  background-color: rgba(64, 255, 94, 0.05);
+}
+
+.preview-wrap.portrait .capture-bar {
+  width: 360px;
+}
+
+.capture-btn-primary {
+  font-weight: 700;
+  border-color: rgba(64, 255, 94, 0.85);
+}
+
+.capture-btn-active {
+  background-color: rgba(64, 255, 94, 0.24);
+  border-color: #40ff5e;
+}
+
+.capture-status {
+  color: rgba(64, 255, 94, 0.72);
+  font-family: monospace;
+  font-size: 10px;
+  line-height: 14px;
+  word-break: break-all;
+}
+
+.capture-status-error {
+  color: #ffb703;
+}
+
+.preview-wrap.record-clean .preview-label,
+.preview-wrap.record-clean .glasses-sim {
+  display: none;
+}
+
+.preview-wrap.record-clean .app-shell {
+  outline: none;
+  border-radius: 0;
+  box-shadow: none;
+}
