@@ -1411,3 +1411,191 @@ test('gaze mode temporarily switches to temple on temple touch (GlobalHook/tap/s
   }
 });
 
+test('AIX metadata preserves 480x352 layout and background hide/show recovers viewport, target changes, and canvas contexts cleanly', () => {
+  // 1. Static <script def> and root <view> metadata contract
+  const defMatch = ink.match(/<script def>\s*([\s\S]*?)\s*<\/script>/);
+  assert.ok(defMatch, '<script def> must exist');
+  const defJson = JSON.parse(defMatch[1]);
+  assert.equal(defJson.target, '_blank');
+  assert.equal(defJson.schema?.data?.type, 'object');
+  assert.match(ink, /class="app-shell app-viewport-fill\b/);
+  assert.match(ink, /style="width:\s*480px;\s*height:\s*352px;\{\{shellViewportStyle\}\}"/);
+  assert.equal(pageDefinition.data.shellViewportStyle, ' width: 100vw; height: 100vh;');
+
+  const previousOrientation = globalThis.AbsoluteOrientationSensor;
+  const previousWx = globalThis.wx;
+  const previousInnerWidth = globalThis.innerWidth;
+  const previousInnerHeight = globalThis.innerHeight;
+  const previousSetTimeout = globalThis.setTimeout;
+  const previousClearTimeout = globalThis.clearTimeout;
+  const previousAddEventListener = globalThis.addEventListener;
+  const previousRemoveEventListener = globalThis.removeEventListener;
+
+  const sensors = [];
+  const timers = [];
+  let nextTimerId = 1;
+  let bridgeCtxCreations = 0;
+  let gazeCtxCreations = 0;
+  const resizeListeners = new Set();
+
+  globalThis.AbsoluteOrientationSensor = class extends FakeOrientationSensor {
+    constructor(opts) {
+      super(opts);
+      sensors.push(this);
+    }
+  };
+  globalThis.wx = {
+    createCanvasContext(id) {
+      if (id === 'bridgeConsoleCanvas') bridgeCtxCreations += 1;
+      if (id === 'gazeCanvas') gazeCtxCreations += 1;
+      return createFakeCanvasContext();
+    },
+  };
+  globalThis.setTimeout = (callback, delay) => {
+    const id = nextTimerId;
+    nextTimerId += 1;
+    const entry = { id, callback, delay, cleared: false };
+    timers.push(entry);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const found = timers.find((item) => item.id === id);
+    if (found) found.cleared = true;
+  };
+  globalThis.addEventListener = (type, listener) => {
+    if (type === 'resize') resizeListeners.add(listener);
+  };
+  globalThis.removeEventListener = (type, listener) => {
+    if (type === 'resize') resizeListeners.delete(listener);
+  };
+
+  try {
+    globalThis.innerWidth = 480;
+    globalThis.innerHeight = 352;
+
+    const page = createPage('bridge-hub', 'gaze');
+    page._game = Game.startGame(page._game, 'tide-3', Date.now()).state;
+    page.persist = () => true;
+    page.showToast = () => {};
+    page.startClock = () => {};
+    page.stopClock = () => {};
+    page.refreshFromClock = () => {};
+    page._viewportSyncTimers = [];
+    page.renderAll();
+
+    // Activate gaze mode + 3D bridge console on bridge-hub
+    assert.equal(page.syncControlModeRuntime(), true);
+    sensors[0].emit('reading');
+    page.syncBridgeConsoleRuntime();
+    assert.equal(page._bridgeConsole.active, true);
+    assert.equal(page._gaze.active, true);
+    assert.equal(page.data.canvasWidth, 480);
+    assert.equal(page.data.canvasHeight, 352);
+    assert.equal(page.data.viewportHeight, 316);
+
+    // 2. Going to background via onHide() in gaze mode on bridge-hub MUST NOT restart bridgeConsole
+    page.onHide();
+    assert.equal(page._bridgeConsole.active, false, 'onHide must keep bridgeConsole stopped even in gaze mode');
+    assert.equal(page._gaze.active, false, 'onHide must stop gaze controller');
+    assert.equal(page.data.gazeActive, false);
+    assert.equal(sensors[0].stopped, 1);
+
+    // 3. Re-entering while host briefly reports invalid transient 0x0 / 50x50 dimensions must NOT corrupt 480x352
+    globalThis.innerWidth = 0;
+    globalThis.innerHeight = 0;
+    page.onShow();
+    assert.equal(page.data.canvasWidth, 480);
+    assert.equal(page.data.canvasHeight, 352);
+    assert.equal(page.data.viewportHeight, 316);
+    assert.equal(page._bridgeConsole.active, true);
+    assert.equal(page._viewportSyncTimers.length, 3, 'onShow must schedule settle viewport sync timers');
+
+    globalThis.innerWidth = 50;
+    globalThis.innerHeight = 50;
+    assert.equal(page.syncViewportMetrics(), false, 'tiny transient viewport must be ignored');
+    assert.equal(page.data.canvasHeight, 352);
+
+    // 4. Compact 480x168 card container (e.g. _current target) must not inflate viewportHeight past 168px
+    globalThis.innerWidth = 480;
+    globalThis.innerHeight = 168;
+    page.onTargetChanged('_current', '_blank');
+    assert.equal(page.data.hostTarget, '_current');
+    assert.equal(page.data.canvasWidth, 480);
+    assert.equal(page.data.canvasHeight, 168);
+    assert.equal(page.data.viewportHeight, 132, 'compact 480x168 host must compute exact 132px viewportHeight without 240px floor inflation');
+    assert.equal(page._bridgeConsole.height, 132);
+    assert.equal(page._bridgeConsole.context, null, 'resizing canvas must invalidate stale bridgeConsole context');
+    assert.equal(page._gaze.height, 168);
+    assert.equal(page._gaze.context, null, 'resizing canvas must invalidate stale gaze context');
+
+    // 5. Delayed settlement back to full-screen 480x352 via settle timer recovers full aspect ratio
+    globalThis.innerWidth = 480;
+    globalThis.innerHeight = 352;
+    const settleTimers = timers.filter((item) => !item.cleared && [60, 220, 500].includes(item.delay));
+    assert.ok(settleTimers.length >= 1, 'onTargetChanged must arm settle sync timers');
+    settleTimers[0].callback();
+    assert.equal(page.data.canvasWidth, 480);
+    assert.equal(page.data.canvasHeight, 352);
+    assert.equal(page.data.viewportHeight, 316);
+    assert.equal(page._bridgeConsole.height, 316);
+    assert.equal(page._gaze.height, 352);
+
+    // Same-size forced target transition still invalidates canvas contexts to survive surface re-attachment
+    const prevBridgeCtxCount = bridgeCtxCreations;
+    page._bridgeConsole.context = createFakeCanvasContext();
+    page._gaze.context = createFakeCanvasContext();
+    page.onTargetChanged('_blank', '_current');
+    assert.equal(page.data.hostTarget, '_blank');
+    assert.equal(page._bridgeConsole.context, null);
+    assert.equal(page._gaze.context, null);
+    page._bridgeConsole.step(Date.now());
+    assert.equal(bridgeCtxCreations, prevBridgeCtxCount + 1, 'bridgeConsole must re-acquire canvas context on next frame');
+
+    // 6. onHide clears pending viewport sync timers cleanly
+    const pendingBeforeHide = [...page._viewportSyncTimers];
+    assert.ok(pendingBeforeHide.length > 0);
+    page.onHide();
+    assert.equal(page._viewportSyncTimers.length, 0);
+    pendingBeforeHide.forEach((id) => {
+      const entry = timers.find((item) => item.id === id);
+      assert.equal(entry?.cleared, true);
+    });
+
+    // 7. onLoad registers resize listener and onUnload removes it cleanly
+    const prevLocalStorage = globalThis.localStorage;
+    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+    try {
+      const freshPage = {
+        ...pageDefinition,
+        data: structuredClone(pageDefinition.data),
+        setData(patch, callback) {
+          Object.assign(this.data, patch);
+          if (callback) callback();
+        },
+      };
+      freshPage.onLoad();
+      assert.equal(resizeListeners.size, 1);
+      globalThis.innerWidth = 360;
+      globalThis.innerHeight = 480;
+      for (const listener of resizeListeners) listener();
+      assert.equal(freshPage.data.canvasWidth, 360);
+      assert.equal(freshPage.data.canvasHeight, 480);
+      freshPage.onUnload();
+      assert.equal(resizeListeners.size, 0);
+    } finally {
+      globalThis.localStorage = prevLocalStorage;
+    }
+
+    assert.ok(gazeCtxCreations >= 0);
+  } finally {
+    globalThis.AbsoluteOrientationSensor = previousOrientation;
+    globalThis.wx = previousWx;
+    globalThis.innerWidth = previousInnerWidth;
+    globalThis.innerHeight = previousInnerHeight;
+    globalThis.setTimeout = previousSetTimeout;
+    globalThis.clearTimeout = previousClearTimeout;
+    globalThis.addEventListener = previousAddEventListener;
+    globalThis.removeEventListener = previousRemoveEventListener;
+  }
+});
+

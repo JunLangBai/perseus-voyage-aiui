@@ -29,8 +29,8 @@ export function normalizeViewport(rawWidth, rawHeight) {
   const width = Number(rawWidth) > 0 ? Math.floor(Number(rawWidth)) : DEFAULT_VIEWPORT.width;
   const height = Number(rawHeight) > 0 ? Math.floor(Number(rawHeight)) : DEFAULT_VIEWPORT.height;
   return {
-    width: Math.max(300, width),
-    height: Math.max(240, height),
+    width: Math.max(240, width),
+    height: Math.max(120, height),
   };
 }
 
@@ -77,7 +77,7 @@ export function computeFrameGeometry(screen, viewportInput = DEFAULT_VIEWPORT) {
 
   const viewportTop = cursorY;
   const viewportBottom = chrome.showControlBar ? controlRect.y : height - M.padY;
-  const viewportHeight = Math.max(120, viewportBottom - viewportTop);
+  const viewportHeight = Math.max(80, viewportBottom - viewportTop);
 
   return {
     width,

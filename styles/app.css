@@ -24,6 +24,11 @@
   overflow: hidden;
 }
 
+.app-viewport-fill {
+  width: 100vw !important;
+  height: 100vh !important;
+}
+
 /* Full-screen 0-FPS Static Cockpit HUD Canopy Overlay (Zero-Canvas Static PNG) */
 .cockpit-bg-layer {
   position: absolute;

@@ -1,7 +1,14 @@
 <script def>
 {
   "navigationBarTitleText": "英仙座远航",
-  "description": "Rokid AIUI 立体星轨全息舰桥控制台（V型双轴翼台 + 中央八角星盘全息仪 + 顶舱翼片，注视展开固定）与视线/镜腿双模策略应用。"
+  "description": "Rokid AIUI 立体星轨全息舰桥控制台（V型双轴翼台 + 中央八角星盘全息仪 + 顶舱翼片，注视展开固定）与视线/镜腿双模策略应用。",
+  "target": "_blank",
+  "schema": {
+    "data": {
+      "type": "object",
+      "properties": {}
+    }
+  }
 }
 </script>
 
@@ -85,6 +92,13 @@ const SCREEN_LIST_KEYS = Object.freeze({
   starfield: ['starfieldInnerNodes', 'starfieldOuterNodes'],
 });
 
+function readHostViewport() {
+  const rawW = Number(globalThis.innerWidth);
+  const rawH = Number(globalThis.innerHeight);
+  if (!(rawW >= 120 && rawH >= 100)) return null;
+  return normalizeViewport(rawW, rawH);
+}
+
 function eventDataset(event) {
   if (event && event.currentTarget && event.currentTarget.dataset) return event.currentTarget.dataset;
   if (event && event.target && event.target.dataset) return event.target.dataset;
@@ -131,6 +145,8 @@ export default {
     screen: 'boot',
     layer: 'panel',
     transitionClass: 'slide-in-right',
+    shellViewportStyle: ' width: 100vw; height: 100vh;',
+    hostTarget: '_blank',
     isBridgeHub: false,
     isBridge: false,
     isStarfield: false,
@@ -283,8 +299,21 @@ export default {
     // Do NOT call enableWorldAwareness() unconditionally here:
     // GazeAimController activates it only as Tier-2 sensor fallback when gaze mode is chosen,
     // preventing conflicts with AbsoluteOrientationSensor and keeping temple mode 100% sensor-free.
-    const viewport = normalizeViewport(globalThis.innerWidth, globalThis.innerHeight);
+    const viewport = readHostViewport() || { ...DEFAULT_VIEWPORT };
     this._viewport = viewport;
+    this._hostTarget = '_blank';
+    this._viewportSyncTimers = [];
+    this._onWindowResize = null;
+    if (typeof globalThis.addEventListener === 'function') {
+      this._onWindowResize = () => {
+        this.syncViewportMetrics();
+      };
+      try {
+        globalThis.addEventListener('resize', this._onWindowResize);
+      } catch {
+        this._onWindowResize = null;
+      }
+    }
     this._focusContextKey = '';
     this._focusIndex = -1;
     this._focusTargetId = '';
@@ -359,40 +388,96 @@ export default {
     }, 650);
   },
 
-  syncViewportMetrics() {
-    const rawW = Number(globalThis.innerWidth);
-    const rawH = Number(globalThis.innerHeight);
-    if (!(rawW > 0 && rawH > 0)) return false;
-    const next = normalizeViewport(rawW, rawH);
-    if (
+  clearViewportSyncTimers() {
+    if (Array.isArray(this._viewportSyncTimers) && this._viewportSyncTimers.length > 0) {
+      for (let i = 0; i < this._viewportSyncTimers.length; i += 1) {
+        clearTimeout(this._viewportSyncTimers[i]);
+      }
+      this._viewportSyncTimers = [];
+    }
+  },
+
+  scheduleViewportSync() {
+    this.clearViewportSyncTimers();
+    if (!Array.isArray(this._viewportSyncTimers)) {
+      this._viewportSyncTimers = [];
+    }
+    const delays = [60, 220, 500];
+    for (let i = 0; i < delays.length; i += 1) {
+      const timerId = setTimeout(() => {
+        if (Array.isArray(this._viewportSyncTimers)) {
+          this._viewportSyncTimers = this._viewportSyncTimers.filter((id) => id !== timerId);
+        }
+        this.syncViewportMetrics();
+      }, delays[i]);
+      this._viewportSyncTimers.push(timerId);
+    }
+  },
+
+  syncViewportMetrics(options = {}) {
+    const force = Boolean(options && options.force);
+    const next = readHostViewport();
+    if (!next) return false;
+    const unchanged = Boolean(
       this._viewport
       && this._viewport.width === next.width
       && this._viewport.height === next.height
       && this.data.canvasWidth === next.width
-      && this.data.canvasHeight === next.height
-    ) {
+      && this.data.canvasHeight === next.height,
+    );
+    if (unchanged && !force) {
       return false;
     }
     this._viewport = next;
-    if (this._gaze) {
-      this._gaze.setViewport(next.width, next.height);
-    }
     this.renderAll(Date.now(), {
       canvasWidth: next.width,
       canvasHeight: next.height,
     });
+    if (this._gaze) {
+      const gazeSizeChanged = this._gaze.width !== next.width || this._gaze.height !== next.height;
+      this._gaze.setViewport(next.width, next.height);
+      if (force && !gazeSizeChanged && this._gaze.active && !this._gaze.fallback) {
+        this._gaze.context = null;
+        this._gaze.lastDrawn = null;
+        this._gaze.wake();
+      }
+    }
     if (this.data.screen === BRIDGE_HUB_SCREEN && this._bridgeConsole?.active) {
-      this._bridgeConsole.setViewport(this.data.viewportWidth, this.data.viewportHeight);
+      const nextConsoleW = Number(this.data.viewportWidth) || 456;
+      const nextConsoleH = Number(this.data.viewportHeight) || 316;
+      const consoleSizeChanged = this._bridgeConsole.width !== nextConsoleW
+        || this._bridgeConsole.height !== nextConsoleH;
+      this._bridgeConsole.setViewport(nextConsoleW, nextConsoleH);
+      if (force && !consoleSizeChanged) {
+        this._bridgeConsole.context = null;
+        this._bridgeConsole.lastRenderKey = '';
+        this._bridgeConsole.markDirty();
+      }
+    }
+    if ((this.data.screen === 'travel' || this.data.screen === 'battle') && this._cutscene?.active) {
+      this.syncCutsceneRuntime();
     }
     return true;
   },
 
   onReady() {
     this.syncViewportMetrics();
+    this.scheduleViewportSync();
+  },
+
+  onTargetChanged(target, _previousTarget) {
+    const nextTarget = target === '_current' || target === '_inline' ? '_current' : '_blank';
+    this._hostTarget = nextTarget;
+    if (this.data.hostTarget !== nextTarget) {
+      this.setData({ hostTarget: nextTarget });
+    }
+    this.syncViewportMetrics({ force: true });
+    this.scheduleViewportSync();
   },
 
   onShow() {
     this.syncViewportMetrics();
+    this.scheduleViewportSync();
     this.startClock();
     this.refreshFromClock();
     if (this.data.screen !== 'boot') {
@@ -403,16 +488,28 @@ export default {
   },
 
   onHide() {
+    this.clearViewportSyncTimers();
     this.clearTempTempleTimer();
     this._tempTempleWakeAt = 0;
     this._tempTempleWakeViaRawTouch = false;
     this._pendingRestoreGazeAfterBattle = false;
-    if (this.data.tempTempleActive) {
-      this.setData({ tempTempleActive: false });
-    }
     this.stopBridgeConsole();
     this.stopCutscene();
-    this.stopGazeMode();
+    this._suppressGazeIdleCallback = true;
+    try {
+      this.stopGazeMode();
+    } finally {
+      this._suppressGazeIdleCallback = false;
+    }
+    if (this.data.tempTempleActive || this.data.gazeActive || this.data.gazeStarting) {
+      this.setData({
+        ...neutralSpatialPatch(),
+        gazeStarting: false,
+        gazeFocusId: '',
+        gazeFocusLabel: '',
+        tempTempleActive: false,
+      });
+    }
     this.stopVoiceResources();
     this.stopClock();
     this.cancelPendingTempleTap();
@@ -420,13 +517,27 @@ export default {
   },
 
   onUnload() {
+    this.clearViewportSyncTimers();
+    if (this._onWindowResize && typeof globalThis.removeEventListener === 'function') {
+      try {
+        globalThis.removeEventListener('resize', this._onWindowResize);
+      } catch {
+        // Ignore teardown errors.
+      }
+      this._onWindowResize = null;
+    }
     this.clearTempTempleTimer();
     this._tempTempleWakeAt = 0;
     this._tempTempleWakeViaRawTouch = false;
     this._pendingRestoreGazeAfterBattle = false;
     this.stopBridgeConsole();
     this.stopCutscene();
-    this.stopGazeMode();
+    this._suppressGazeIdleCallback = true;
+    try {
+      this.stopGazeMode();
+    } finally {
+      this._suppressGazeIdleCallback = false;
+    }
     this.stopVoiceResources();
     this.stopClock();
     if (this._game) this.persist();
@@ -2421,6 +2532,10 @@ export default {
       window.close();
       return;
     }
+    if (typeof wx !== 'undefined' && typeof wx.exitMiniProgram === 'function') {
+      wx.exitMiniProgram();
+      return;
+    }
     this.renderAll();
     this.showToast('当前环境不支持退出游戏。');
   },
@@ -2830,7 +2945,10 @@ export default {
 </script>
 
 <page>
-  <view class="app-shell {{isGazeControl ? 'mode-gaze' : 'mode-temple'}}">
+  <view
+    class="app-shell app-viewport-fill {{isGazeControl ? 'mode-gaze' : 'mode-temple'}}"
+    style="width: 480px; height: 352px;{{shellViewportStyle}}"
+  >
     <!-- Static 0-FPS Cockpit HUD Canopy Overlay (Zero-Canvas Instant PNG) -->
     <view class="cockpit-bg-layer">
       <image class="cockpit-frame-img" src="/assets/hud/cockpit-frame.png" mode="scaleToFill" style="width: {{canvasWidth}}px; height: {{canvasHeight}}px;"></image>

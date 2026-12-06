@@ -195,7 +195,12 @@ export class GazeAimController {
     this.height = nextH;
     this.x = clamp(ratioX * nextW, GAZE_CONFIG.cursorPaddingPx, Math.max(GAZE_CONFIG.cursorPaddingPx, nextW - GAZE_CONFIG.cursorPaddingPx));
     this.y = clamp(ratioY * nextH, GAZE_CONFIG.cursorPaddingPx, Math.max(GAZE_CONFIG.cursorPaddingPx, nextH - GAZE_CONFIG.cursorPaddingPx));
+    this.context = null;
+    this.lastDrawn = null;
     this.anchorToCursor();
+    if (this.active && !this.fallback && !this.canvasUnavailable) {
+      this.wake();
+    }
   }
 
   setMode(mode) {

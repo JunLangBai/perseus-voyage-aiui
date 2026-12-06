@@ -118,7 +118,13 @@ if ((ink.match(/<widget>/g) || []).length !== 0) fail('Page file must not contai
 
 if (defMatch) {
   try {
-    JSON.parse(defMatch[1]);
+    const defConfig = JSON.parse(defMatch[1]);
+    if (defConfig.target !== '_blank') {
+      fail('<script def> must declare "target": "_blank" for full-screen Rokid Glasses re-entry');
+    }
+    if (!defConfig.schema || defConfig.schema.data?.type !== 'object') {
+      fail('<script def> must declare a valid schema.data object for AIX tool metadata');
+    }
   } catch (error) {
     fail(`<script def> is invalid JSON: ${error.message}`);
   }
@@ -198,6 +204,12 @@ if (/\bbox-shadow\s*:/.test(appStyles)) {
 }
 if (!/\.starfield-track\s*\{[\s\S]*?transition:\s*transform/.test(appStyles)) {
   fail('starfield-track must define a smooth horizontal transform transition');
+}
+if (!/class="app-shell app-viewport-fill\b/.test(ink) || !/style="width:\s*480px;\s*height:\s*352px;\{\{shellViewportStyle\}\}"/.test(ink)) {
+  fail('root <view> must keep static 480x352 AIX layout hint alongside app-viewport-fill responsive sizing');
+}
+if (!/\.app-viewport-fill\s*\{[\s\S]*?width:\s*100vw\s*!important;[\s\S]*?height:\s*100vh\s*!important;/.test(appStyles)) {
+  fail('styles/app.css must define .app-viewport-fill with 100vw/100vh !important');
 }
 if (!/<scroll-view[^>]+class="viewport"/.test(ink)) {
   fail('the main viewport must use scroll-view for smaller device surfaces');

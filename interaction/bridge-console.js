@@ -2139,11 +2139,13 @@ export class BridgeConsoleController {
 
   setViewport(width, height) {
     const nextW = Math.max(220, Math.floor(Number(width) || 456));
-    const nextH = Math.max(180, Math.floor(Number(height) || 316));
+    const nextH = Math.max(80, Math.floor(Number(height) || 316));
     if (nextW === this.width && nextH === this.height) return;
     this.width = nextW;
     this.height = nextH;
-    this.dirty = true;
+    this.context = null;
+    this.lastRenderKey = '';
+    this.markDirty();
   }
 
   start(options = {}) {
