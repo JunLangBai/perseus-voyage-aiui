@@ -235,7 +235,10 @@ for (const handler of [
 }
 
 const templeSource = readFileSync(path.join(root, 'interaction', 'temple.js'), 'utf8');
-for (const forbidden of ['numpadenter', 'escape', 'arrowleft', 'arrowright', 'KeyN']) {
+if (!/isDesktopOnlyCode/.test(templeSource)) {
+  fail('interaction/temple.js must explicitly reject desktop-only keyboard shortcuts');
+}
+for (const forbidden of ['KeyN', 'KeyW', 'KeyA', 'KeyS', 'KeyD']) {
   if (templeSource.includes(`'${forbidden}'`)) {
     fail(`desktop keyboard code found in interaction/temple.js: ${forbidden}`);
   }

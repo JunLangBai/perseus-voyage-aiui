@@ -1400,6 +1400,47 @@ function drawVolumetricBackplane(ctx, frontPoly, backPoly, alpha, isFocused, das
   ctx.stroke();
 }
 
+function quadRowWidth(corners, v) {
+  const left = quadBilinear(corners, 0, v);
+  const right = quadBilinear(corners, 1, v);
+  return Math.max(24, Math.hypot(right.x - left.x, right.y - left.y));
+}
+
+function fitCanvasText(ctx, text, maxWidth) {
+  const str = String(text ?? '');
+  if (!str || !Number.isFinite(maxWidth) || maxWidth <= 8 || typeof ctx.measureText !== 'function') {
+    return str;
+  }
+  if (ctx.measureText(str).width <= maxWidth) return str;
+  const ellipsis = '…';
+  let lo = 0;
+  let hi = str.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (ctx.measureText(str.slice(0, mid) + ellipsis).width <= maxWidth) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo > 0 ? `${str.slice(0, lo)}${ellipsis}` : ellipsis;
+}
+
+function drawFittedText(ctx, text, x, y, maxWidth, fontWeight, baseSize, fontFamily, minSize = 8) {
+  const str = String(text ?? '');
+  if (!str) return;
+  let size = baseSize;
+  ctx.font = `${fontWeight} ${size}px ${fontFamily}`;
+  if (typeof ctx.measureText === 'function' && Number.isFinite(maxWidth) && maxWidth > 8) {
+    while (size > minSize && ctx.measureText(str).width > maxWidth) {
+      size -= 1;
+      ctx.font = `${fontWeight} ${size}px ${fontFamily}`;
+    }
+  }
+  const fitted = fitCanvasText(ctx, str, maxWidth);
+  ctx.fillText(fitted, x, y, maxWidth);
+}
+
 // Draw crisp corner lock chevrons on a chamfered polygon when focused (batched into 1 stroke!).
 function drawPolyLockAccents(ctx, poly, alpha, dashState) {
   if (!poly || poly.length < 4) return;
@@ -1495,38 +1536,38 @@ function drawHeroStation(ctx, card, info, options = {}) {
     drawQuadSegment(ctx, corners, 0.5 - half, 0.96, 0.5 + half, 0.96);
   }
 
-  // 6. Crisp typography with quantized/locked font sizes to prevent per-frame CJK glyph cache misses during morph/pan.
+  // 6. Crisp typography fitted strictly to each projected polygon row (prevents overflow when angled/chamfered).
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  const maxTextW = Math.max(46, quadW * 0.84);
   const quantizedScale = cornersOverride
     ? 1.05
     : Math.round(clamp(quadW / 120, 0.75, 1.25) * 4) / 4;
 
   if (isCore) {
     const titlePt = quadBilinear(corners, 0.5, 0.15);
-    const metricPt = quadBilinear(corners, 0.5, 0.75);
-    const subPt = quadBilinear(corners, 0.5, 0.86);
+    const metricPt = quadBilinear(corners, 0.5, 0.72);
+    const subPt = quadBilinear(corners, 0.5, 0.82);
 
-    const titleSize = Math.round(clamp(14.5 * quantizedScale, 12, 18));
+    const titleMaxW = Math.max(36, quadRowWidth(corners, 0.15) * 0.72);
+    const metricMaxW = Math.max(36, quadRowWidth(corners, 0.72) * 0.74);
+    const subMaxW = Math.max(34, quadRowWidth(corners, 0.82) * 0.66);
+
+    const titleSize = Math.round(clamp(14.5 * quantizedScale, 11, 18));
     const metaSize = Math.round(clamp(10 * quantizedScale, 9, 12));
     const subSize = Math.round(clamp(9 * quantizedScale, 8, 11));
 
-    ctx.font = `${isFocused ? 600 : 500} ${titleSize}px sans-serif`;
     ctx.fillStyle = isFocused ? greenAlpha(a) : greenAlpha(0.88 * a);
     const corePrefix = isFocused ? (isTemple ? '▶ ' : '◆ ') : '◇ ';
-    ctx.fillText(`${corePrefix}${info.title}`, titlePt.x, titlePt.y, maxTextW);
+    drawFittedText(ctx, `${corePrefix}${info.title}`, titlePt.x, titlePt.y, titleMaxW, isFocused ? 600 : 500, titleSize, 'sans-serif', 9);
 
     if (quadH >= 62) {
-      ctx.font = `500 ${metaSize}px monospace`;
       ctx.fillStyle = greenAlpha((isFocused ? 0.96 : 0.72) * a);
-      ctx.fillText(info.metric, metricPt.x, metricPt.y, maxTextW);
+      drawFittedText(ctx, info.metric, metricPt.x, metricPt.y, metricMaxW, 500, metaSize, 'monospace', 7.5);
     }
 
     if (quadH >= 70 && a >= 0.40) {
-      ctx.font = `400 ${subSize}px sans-serif`;
       ctx.fillStyle = greenAlpha(0.56 * a);
-      ctx.fillText(info.sub, subPt.x, subPt.y, maxTextW);
+      drawFittedText(ctx, info.sub, subPt.x, subPt.y, subMaxW, 400, subSize, 'sans-serif', 7.5);
     }
     return;
   }
@@ -1536,25 +1577,26 @@ function drawHeroStation(ctx, card, info, options = {}) {
   const metricPt = quadBilinear(corners, 0.5, 0.69);
   const subPt = quadBilinear(corners, 0.5, 0.83);
 
+  const titleMaxW = Math.max(40, quadRowWidth(corners, 0.14) * 0.78);
+  const metricMaxW = Math.max(40, quadRowWidth(corners, 0.69) * 0.84);
+  const subMaxW = Math.max(38, quadRowWidth(corners, 0.83) * 0.78);
+
   const titleSize = Math.round(clamp(13.5 * quantizedScale, 11, 16));
   const metaSize = Math.round(clamp(10 * quantizedScale, 9, 12));
   const subSize = Math.round(clamp(9 * quantizedScale, 8, 11));
 
-  ctx.font = `${isFocused ? 600 : 500} ${titleSize}px sans-serif`;
   ctx.fillStyle = isFocused ? greenAlpha(a) : greenAlpha(0.88 * a);
   const wingPrefix = isFocused ? (isTemple ? '▶ ' : '◆ ') : '';
-  ctx.fillText(`${wingPrefix}${info.title}`, titlePt.x, titlePt.y, maxTextW);
+  drawFittedText(ctx, `${wingPrefix}${info.title}`, titlePt.x, titlePt.y, titleMaxW, isFocused ? 600 : 500, titleSize, 'sans-serif', 9);
 
   if (quadH >= 48) {
-    ctx.font = `500 ${metaSize}px monospace`;
     ctx.fillStyle = greenAlpha((isFocused ? 0.94 : 0.72) * a);
-    ctx.fillText(info.metric, metricPt.x, metricPt.y, maxTextW);
+    drawFittedText(ctx, info.metric, metricPt.x, metricPt.y, metricMaxW, 500, metaSize, 'monospace', 8);
   }
 
   if (quadH >= 56 && a >= 0.40) {
-    ctx.font = `400 ${subSize}px sans-serif`;
     ctx.fillStyle = greenAlpha((info.warn ? 0.92 : 0.56) * a);
-    ctx.fillText(info.sub, subPt.x, subPt.y, maxTextW);
+    drawFittedText(ctx, info.sub, subPt.x, subPt.y, subMaxW, 400, subSize, 'sans-serif', 8);
   }
 }
 
@@ -1602,19 +1644,18 @@ function drawCanopyPod(ctx, card, info, options = {}) {
 
   const titlePt = quadBilinear(corners, 0.5, 0.30);
   const subPt = quadBilinear(corners, 0.5, 0.76);
-  const maxTextW = Math.max(40, quadW * 0.78);
+  const titleMaxW = Math.max(38, quadRowWidth(corners, 0.30) * 0.76);
+  const subMaxW = Math.max(36, quadRowWidth(corners, 0.76) * 0.74);
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.font = `${isFocused ? 600 : 500} 11.5px sans-serif`;
   ctx.fillStyle = isFocused ? greenAlpha(a) : greenAlpha(0.82 * a);
   const prefix = isFocused ? (isTemple ? '▶ ' : '◆ ') : '◇ ';
-  ctx.fillText(`${prefix}${info.title}`, titlePt.x, titlePt.y, maxTextW);
+  drawFittedText(ctx, `${prefix}${info.title}`, titlePt.x, titlePt.y, titleMaxW, isFocused ? 600 : 500, 11.5, 'sans-serif', 9);
 
   if (a >= 0.40) {
-    ctx.font = '400 8.5px monospace';
     ctx.fillStyle = greenAlpha(0.56 * a);
-    ctx.fillText(info.sub, subPt.x, subPt.y, maxTextW);
+    drawFittedText(ctx, info.sub, subPt.x, subPt.y, subMaxW, 400, 8.5, 'monospace', 7.5);
   }
 }
 

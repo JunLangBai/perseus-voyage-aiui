@@ -22,7 +22,11 @@ import {
   DOUBLE_TAP_WINDOW_MS,
   findDefaultFocusIndex,
   findFocusIndex,
+  isTempleTouchSignal,
   moveFocusIndex,
+  TEMP_TEMPLE_TIMEOUT_MS,
+  TEMP_TEMPLE_WAKE_TAP_SUPPRESS_MS,
+  templeGesture,
   templeIntent,
 } from '../../interaction/temple.js';
 import {
@@ -66,9 +70,20 @@ import {
 } from '../../ui/view-model.js';
 import { buildFocusTargets } from '../../ui/focus-targets.js';
 
-const NATIVE_TAP_SUPPRESS_MS = 850;
-const KEY_AFTER_NATIVE_TAP_SUPPRESS_MS = 500;
-const ACTION_DEBOUNCE_MS = 280;
+const NATIVE_TAP_SUPPRESS_MS = 600;
+const KEY_AFTER_NATIVE_TAP_SUPPRESS_MS = 400;
+const ACTION_DEBOUNCE_MS = 240;
+const TEMP_TEMPLE_ENTER_TOAST = '已短暂切换为镜腿模式，30秒无操作后恢复视觉专注';
+const TEMP_TEMPLE_RESTORE_TOAST = '30秒无操作，已恢复视觉专注模式';
+
+const SCREEN_LIST_KEYS = Object.freeze({
+  opening: ['openingPlanets'],
+  'voice-commands': ['voiceCommandPage'],
+  mail: ['mailEvents'],
+  'mail-detail': ['eventOptions'],
+  trade: ['tradeOffers'],
+  starfield: ['starfieldInnerNodes', 'starfieldOuterNodes'],
+});
 
 function eventDataset(event) {
   if (event && event.currentTarget && event.currentTarget.dataset) return event.currentTarget.dataset;
@@ -133,6 +148,7 @@ export default {
     controlMode: 'temple',
     isGazeControl: false,
     isTempleControl: true,
+    tempTempleActive: false,
     gazeStarting: false,
     gazeActive: false,
     gazeFallback: false,
@@ -165,6 +181,11 @@ export default {
     ttsSpeaking: false,
     tickerText: '深空中继在线',
     resourceItems: [],
+    resPopulation: '0',
+    resEnergy: '0',
+    resAlloy: '0',
+    resShips: '0',
+    resShipsWarning: false,
     claimReady: false,
     autoHarvestStatus: '',
     colonyUpkeepEnabled: true,
@@ -270,11 +291,18 @@ export default {
     this._pendingTapTargetId = '';
     this._pendingTapScreen = '';
     this._lastTempleKeyAt = 0;
+    this._lastTempleTapKeyAt = 0;
     this._lastNativeTapAt = 0;
     this._lastActionExecutedAt = 0;
     this._templeInputState = createTempleInputState();
     this._singleTapTimer = null;
     this._singleTapToken = 0;
+    this._tempTempleTimer = null;
+    this._tempTempleToken = 0;
+    this._tempTempleWakeAt = 0;
+    this._tempTempleWakeViaRawTouch = false;
+    this._pendingRestoreGazeAfterBattle = false;
+    this._suppressGazeIdleCallback = false;
     this._clockTimer = null;
     this._autosaveTimer = null;
     this._gazeFallbackNotified = false;
@@ -331,15 +359,57 @@ export default {
     }, 650);
   },
 
+  syncViewportMetrics() {
+    const rawW = Number(globalThis.innerWidth);
+    const rawH = Number(globalThis.innerHeight);
+    if (!(rawW > 0 && rawH > 0)) return false;
+    const next = normalizeViewport(rawW, rawH);
+    if (
+      this._viewport
+      && this._viewport.width === next.width
+      && this._viewport.height === next.height
+      && this.data.canvasWidth === next.width
+      && this.data.canvasHeight === next.height
+    ) {
+      return false;
+    }
+    this._viewport = next;
+    if (this._gaze) {
+      this._gaze.setViewport(next.width, next.height);
+    }
+    this.renderAll(Date.now(), {
+      canvasWidth: next.width,
+      canvasHeight: next.height,
+    });
+    if (this.data.screen === BRIDGE_HUB_SCREEN && this._bridgeConsole?.active) {
+      this._bridgeConsole.setViewport(this.data.viewportWidth, this.data.viewportHeight);
+    }
+    return true;
+  },
+
+  onReady() {
+    this.syncViewportMetrics();
+  },
+
   onShow() {
+    this.syncViewportMetrics();
     this.startClock();
     this.refreshFromClock();
-    this.syncControlModeRuntime();
-    this.syncBridgeConsoleRuntime();
-    this.syncCutsceneRuntime();
+    if (this.data.screen !== 'boot') {
+      this.syncControlModeRuntime();
+      this.syncBridgeConsoleRuntime();
+      this.syncCutsceneRuntime();
+    }
   },
 
   onHide() {
+    this.clearTempTempleTimer();
+    this._tempTempleWakeAt = 0;
+    this._tempTempleWakeViaRawTouch = false;
+    this._pendingRestoreGazeAfterBattle = false;
+    if (this.data.tempTempleActive) {
+      this.setData({ tempTempleActive: false });
+    }
     this.stopBridgeConsole();
     this.stopCutscene();
     this.stopGazeMode();
@@ -350,6 +420,10 @@ export default {
   },
 
   onUnload() {
+    this.clearTempTempleTimer();
+    this._tempTempleWakeAt = 0;
+    this._tempTempleWakeViaRawTouch = false;
+    this._pendingRestoreGazeAfterBattle = false;
     this.stopBridgeConsole();
     this.stopCutscene();
     this.stopGazeMode();
@@ -623,10 +697,118 @@ export default {
   },
 
   isGazeControlActive() {
-    return resolveControlMode(this._game) === 'gaze' && !this.data.gazeFallback;
+    return resolveControlMode(this._game) === 'gaze'
+      && !this.data.gazeFallback
+      && !this.data.tempTempleActive;
+  },
+
+  canEnterTempTempleMode() {
+    if (this.data.screen === 'boot' || this.data.screen === 'battle') return false;
+    return resolveControlMode(this._game) === 'gaze'
+      && !this.data.gazeFallback
+      && !this.data.tempTempleActive;
+  },
+
+  clearTempTempleTimer() {
+    if (this._tempTempleTimer) {
+      clearTimeout(this._tempTempleTimer);
+      this._tempTempleTimer = null;
+    }
+    this._tempTempleToken = (this._tempTempleToken || 0) + 1;
+  },
+
+  scheduleTempTempleRestore(timeoutMs = TEMP_TEMPLE_TIMEOUT_MS) {
+    if (!this.data.tempTempleActive) return;
+    if (resolveControlMode(this._game) !== 'gaze' || this.data.gazeFallback) {
+      this.clearTempTempleTimer();
+      return;
+    }
+    this.clearTempTempleTimer();
+    const token = this._tempTempleToken;
+    const waitMs = Math.max(0, Number(timeoutMs) || TEMP_TEMPLE_TIMEOUT_MS);
+    this._tempTempleTimer = setTimeout(() => {
+      if (token !== this._tempTempleToken) return;
+      this._tempTempleTimer = null;
+      this.exitTempTempleMode({ reason: 'timeout' });
+    }, waitMs);
+  },
+
+  touchTempTempleActivity() {
+    if (!this.data.tempTempleActive) return;
+    this._pendingRestoreGazeAfterBattle = false;
+    this.scheduleTempTempleRestore();
+  },
+
+  enterTempTempleMode({ fromRawTouch = false, now = Date.now() } = {}) {
+    if (!this.canEnterTempTempleMode()) return false;
+    const seededFocusId = this.data.gazeFocusId || '';
+    this.cancelPendingTempleTap();
+    this._pendingRestoreGazeAfterBattle = false;
+    this._tempTempleWakeAt = now;
+    this._tempTempleWakeViaRawTouch = Boolean(fromRawTouch);
+
+    this._suppressGazeIdleCallback = true;
+    try {
+      this.stopGazeMode();
+    } finally {
+      this._suppressGazeIdleCallback = false;
+    }
+
+    if (seededFocusId) {
+      const targets = this.getFocusTargets();
+      if (findFocusIndex(targets, seededFocusId) >= 0) {
+        this._focusTargetId = seededFocusId;
+      }
+    }
+
+    this.renderAll(now, {
+      ...neutralSpatialPatch(),
+      gazeStarting: false,
+      gazeFallback: false,
+      gazeFocusId: '',
+      gazeFocusLabel: '',
+      tempTempleActive: true,
+    });
+    this.syncBridgeConsoleRuntime();
+    this.scheduleTempTempleRestore();
+    this.showToast(TEMP_TEMPLE_ENTER_TOAST, 3000);
+    return true;
+  },
+
+  exitTempTempleMode({ reason = 'timeout', silent = false } = {}) {
+    this.clearTempTempleTimer();
+    this._tempTempleWakeAt = 0;
+    this._tempTempleWakeViaRawTouch = false;
+    if (!this.data.tempTempleActive) return false;
+
+    if (reason === 'timeout' && (this.data.screen === 'boot' || this.data.screen === 'battle')) {
+      this._pendingRestoreGazeAfterBattle = true;
+      return false;
+    }
+
+    this._pendingRestoreGazeAfterBattle = false;
+    this.cancelPendingTempleTap();
+    this.setData({ tempTempleActive: false });
+
+    if (reason === 'timeout' && resolveControlMode(this._game) === 'gaze' && !this.data.gazeFallback) {
+      const started = this.syncControlModeRuntime();
+      this.renderAll();
+      this.syncBridgeConsoleRuntime();
+      if (!silent) {
+        if (started) {
+          this.showToast(TEMP_TEMPLE_RESTORE_TOAST, 3000);
+        } else {
+          this.showToast('传感器暂不可用，继续保持镜腿操控', 2600);
+        }
+      }
+      return started;
+    }
+    return true;
   },
 
   handleGazeModeChange(mode, sensorKind = '') {
+    if (this._suppressGazeIdleCallback && mode === 'idle') return;
+    if (this.data.tempTempleActive && mode !== 'idle') return;
     if (mode === 'starting') {
       this.renderAll(Date.now(), {
         gazeStarting: true,
@@ -712,8 +894,13 @@ export default {
   syncControlModeRuntime() {
     const mode = resolveControlMode(this._game);
     const controller = this.ensureGazeController();
-    if (mode === 'temple') {
-      controller.stop();
+    if (mode === 'temple' || this.data.tempTempleActive) {
+      this._suppressGazeIdleCallback = true;
+      try {
+        controller.stop();
+      } finally {
+        this._suppressGazeIdleCallback = false;
+      }
       this.renderAll(Date.now(), {
         ...neutralSpatialPatch(),
         gazeStarting: false,
@@ -830,7 +1017,7 @@ export default {
   },
 
   scheduleSingleTap() {
-    if (this.isGazeControlActive()) return;
+    if (this.isGazeControlActive() && this.data.gazeActive) return;
     const now = Date.now();
     const lastNativeAt = Number(this._lastNativeTapAt) || 0;
     if (lastNativeAt && now - lastNativeAt <= KEY_AFTER_NATIVE_TAP_SUPPRESS_MS) {
@@ -867,37 +1054,64 @@ export default {
     }
   },
 
-  applyTempleIntent(intent) {
-    // Strict mode separation: when gaze control is active (not fallen back),
-    // temple swipes and single taps must NOT hijack focus or trigger buttons.
-    if (this.isGazeControlActive()) {
-      if (intent.type === 'back') {
+  applyTempleIntent(intent, options = {}) {
+    if (this.data.screen === 'boot' || this.data.screen === 'battle') return;
+    const now = Number(options.now) || Date.now();
+    const justEnteredTempTemple = Boolean(options.justEnteredTempTemple);
+    const isBack = intent.type === 'back' || (intent.type === 'tap' && intent.sequence === 'double');
+    // Defensive guard if applyTempleIntent is ever called directly while active gaze is still on.
+    if (this.isGazeControlActive() && this.data.gazeActive) {
+      if (isBack) {
+        this.cancelPendingTempleTap();
         this.abortActiveVoiceListen();
-        this.goBack();
+        this.goBack({ __fromFocusAction: true, fromTempleBack: true });
+        return;
       }
-      return;
+      if (!this.enterTempTempleMode({ fromRawTouch: false, now })) {
+        return;
+      }
     }
     if (intent.type === 'previous') {
+      this._tempTempleWakeViaRawTouch = false;
       this.cancelPendingTempleTap();
       this.moveFocus(-1);
       return;
     }
     if (intent.type === 'next') {
+      this._tempTempleWakeViaRawTouch = false;
       this.cancelPendingTempleTap();
       this.moveFocus(1);
       return;
     }
-    if (intent.type === 'back' || (intent.type === 'tap' && intent.sequence === 'double')) {
+    if (isBack) {
+      this._tempTempleWakeViaRawTouch = false;
       this.cancelPendingTempleTap();
       this.abortActiveVoiceListen();
-      this.goBack();
+      this.goBack({
+        __fromFocusAction: true,
+        fromTempleBack: true,
+        suppressMenuToast: justEnteredTempTemple,
+      });
       return;
     }
     if (intent.type === 'tap' && intent.sequence === 'single') {
+      // First touch waking temporary temple mode only reveals temple focus & prompts the user
+      // instead of blindly activating an unseen button (a rapid 2nd tap still works as double-tap back).
+      if (justEnteredTempTemple) {
+        return;
+      }
+      if (
+        this._tempTempleWakeViaRawTouch
+        && this._tempTempleWakeAt
+        && now - this._tempTempleWakeAt <= TEMP_TEMPLE_WAKE_TAP_SUPPRESS_MS
+      ) {
+        this._tempTempleWakeViaRawTouch = false;
+        return;
+      }
+      this._tempTempleWakeViaRawTouch = false;
       // Invoke microphone / speech recognition synchronously inside the key event when focused on the
-      // voice trigger so runtime interaction gates accept start(); a second tap within 360ms aborts & goes back.
+      // voice trigger so runtime interaction gates accept start(); a second tap within the window aborts & goes back.
       if (this.isVoiceFocusTarget()) {
-        const now = Date.now();
         const lastNativeAt = Number(this._lastNativeTapAt) || 0;
         if (lastNativeAt && now - lastNativeAt <= KEY_AFTER_NATIVE_TAP_SUPPRESS_MS) {
           return;
@@ -924,16 +1138,23 @@ export default {
 
   shouldIgnoreNativeTap(event, now = Date.now()) {
     if (!this.isNativeTemplateTap(event)) return false;
-    // In active gaze control mode, native touch/tap should not bypass dwell confirmation.
-    if (this.isGazeControlActive()) return true;
+    // In active gaze control mode, a native temple tap safely enters temporary temple mode
+    // (revealing focus & prompting user) without blindly activating the tapped button on first touch.
+    if (this.isGazeControlActive() && this.data.gazeActive) {
+      this.enterTempTempleMode({ fromRawTouch: false, now });
+      return true;
+    }
     if (this._singleTapTimer) return true;
-    const lastKeyAt = Number(this._lastTempleKeyAt) || 0;
-    if (lastKeyAt && now - lastKeyAt <= NATIVE_TAP_SUPPRESS_MS) return true;
+    const lastTapKeyAt = Number(this._lastTempleTapKeyAt) || 0;
+    if (lastTapKeyAt && now - lastTapKeyAt <= NATIVE_TAP_SUPPRESS_MS) return true;
     const lastExecAt = Number(this._lastActionExecutedAt) || 0;
     if (lastExecAt && now - lastExecAt <= ACTION_DEBOUNCE_MS) return true;
     this.cancelPendingTempleTap();
     this._lastNativeTapAt = now;
     this._lastActionExecutedAt = now;
+    if (this.data.tempTempleActive) {
+      this.touchTempTempleActivity();
+    }
     return false;
   },
 
@@ -1022,7 +1243,7 @@ export default {
   },
 
   moveFocus(delta) {
-    if (this.isGazeControlActive()) return;
+    if (this.isGazeControlActive() && this.data.gazeActive) return;
     const focus = this.resolveFocus();
     if (focus.targets.length === 0) {
       this.showToast('当前页面没有可执行操作。');
@@ -1148,13 +1369,14 @@ export default {
     return result.ok;
   },
 
-  showToast(text) {
+  showToast(text, durationMs = 2400) {
     this.clearToastTimer();
     this.setData({ toastText: text, toastVisible: true });
+    const delay = Math.max(800, Number(durationMs) || 2400);
     this._toastTimer = setTimeout(() => {
       this.setData({ toastVisible: false });
       this._toastTimer = null;
-    }, 2400);
+    }, delay);
   },
 
   setScreen(screen, direction = 'forward', extraPatch = null) {
@@ -1341,6 +1563,13 @@ export default {
 
   applyControlMode(rawMode, { fromTutorial = false } = {}) {
     this.cancelPendingTempleTap();
+    this.clearTempTempleTimer();
+    this._tempTempleWakeAt = 0;
+    this._tempTempleWakeViaRawTouch = false;
+    this._pendingRestoreGazeAfterBattle = false;
+    if (this.data.tempTempleActive) {
+      this.setData({ tempTempleActive: false });
+    }
     const targetMode = rawMode === 'gaze' || rawMode === 'spatial' ? 'gaze' : 'temple';
     const prevMode = resolveControlMode(this._game);
     const onControlSlide = fromTutorial
@@ -1349,7 +1578,12 @@ export default {
     this.persist();
 
     if (targetMode === 'temple') {
-      this.stopGazeMode();
+      this._suppressGazeIdleCallback = true;
+      try {
+        this.stopGazeMode();
+      } finally {
+        this._suppressGazeIdleCallback = false;
+      }
       if (onControlSlide) {
         this._focusTargetId = 'tutorial-next';
       }
@@ -1359,6 +1593,7 @@ export default {
         gazeFallback: false,
         gazeFocusId: '',
         gazeFocusLabel: '',
+        tempTempleActive: false,
       });
       this.syncBridgeConsoleRuntime();
       this.showToast(onControlSlide
@@ -1502,9 +1737,23 @@ export default {
       );
       if (inv) Object.assign(patch, inv);
     }
+    const prevScreen = this.data.screen;
     const merged = extraPatch ? { ...extraPatch, ...patch } : patch;
-    const delta = diffStatePatch(this.data, merged);
-    if (delta) {
+    const delta = diffStatePatch(this.data, merged) || {};
+    let hasDelta = Object.keys(delta).length > 0;
+    if (screen !== prevScreen) {
+      const listKeys = SCREEN_LIST_KEYS[screen];
+      if (Array.isArray(listKeys)) {
+        for (let i = 0; i < listKeys.length; i += 1) {
+          const key = listKeys[i];
+          if (merged[key] !== undefined) {
+            delta[key] = merged[key];
+            hasDelta = true;
+          }
+        }
+      }
+    }
+    if (hasDelta) {
       this.setData(delta);
     }
     if (this.data.screen === BRIDGE_HUB_SCREEN && this._bridgeConsole?.active) {
@@ -2011,6 +2260,9 @@ export default {
         formatBattleResultTts(this._selectedResult, Boolean(this._game?.completedAt)),
       );
     }
+    if (this._pendingRestoreGazeAfterBattle && this.data.tempTempleActive) {
+      this.exitTempTempleMode({ reason: 'timeout' });
+    }
   },
 
   finishResult(event) {
@@ -2133,6 +2385,10 @@ export default {
       return;
     }
     const prevScreen = this.data.screen;
+    this.clearTempTempleTimer();
+    this._tempTempleWakeAt = 0;
+    this._tempTempleWakeViaRawTouch = false;
+    this._pendingRestoreGazeAfterBattle = false;
     Game.resetSavedState(localStorage);
     this.stopBridgeConsole({ skipClear: true });
     this.stopCutscene();
@@ -2152,6 +2408,7 @@ export default {
       transitionClass: 'slide-in-right',
       gazeFocusId: '',
       gazeFocusLabel: '',
+      tempTempleActive: false,
     });
     this.syncControlModeRuntime();
     this.showToast('存档已重置。');
@@ -2171,10 +2428,23 @@ export default {
   goBack(event) {
     if (this.shouldIgnoreNativeTap(event)) return;
     const screen = this.data.screen;
-    if (screen === 'boot' || screen === 'menu' || screen === 'battle') return;
+    if (screen === 'boot' || screen === 'battle') return;
+    if (screen === 'menu') {
+      if (event && event.fromTempleBack && !event.suppressMenuToast) {
+        this.showToast('已在主菜单，如需退出请选择「退出游戏」。');
+      }
+      return;
+    }
     this.stopMailNarration();
     if (screen === 'tutorial') {
-      this.skipTutorial();
+      const current = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Number(this.data.tutorialIndex) || 0));
+      if (current > 0) {
+        this.prevTutorialSlide();
+      } else if (this.data.tutorialFromMenu) {
+        this.finishTutorial({ skipped: true });
+      } else {
+        this.skipTutorial();
+      }
       return;
     }
     if (screen === 'voice-commands') {
@@ -2237,27 +2507,77 @@ export default {
     // Head gestures are intentionally disabled; interaction follows active mode strictly.
   },
 
-  onKeyDown(event) {
+  handleBridgeConsoleTap(event) {
+    if (this.shouldIgnoreNativeTap(event)) return;
+    // shouldIgnoreNativeTap already checked and recorded ACTION_DEBOUNCE_MS;
+    // run the focused target directly so activateFocusedTarget does not self-debounce.
+    const focus = this.resolveFocus();
+    if (!focus.target) return;
+    focus.target.run();
+  },
+
+  handleTempleKey(event, phase) {
+    if (!event) return;
     const now = Date.now();
-    const intent = templeIntent(event, 'down', this._templeInputState, now);
-    if (!intent) return;
-    this._lastTempleKeyAt = now;
-    if (event.preventDefault) event.preventDefault();
-    if (intent.type === 'consume') return;
-    this.applyTempleIntent(intent);
+    if (!this._templeInputState) {
+      this._templeInputState = createTempleInputState();
+    }
+    const isTouch = isTempleTouchSignal(event);
+    const gesture = templeGesture(event);
+    // Per AIUI events.md: host default actions (app exit on Backspace, root scroll / focus
+    // navigation on ArrowUp/ArrowDown, host activation on Enter) run after onKeyUp.
+    // Never call preventDefault() in onKeyDown (which can disrupt host key-up or bindtap
+    // delivery); call preventDefault() strictly in onKeyUp for handled glasses gestures.
+    if (gesture) {
+      if (phase === 'up' && typeof event.preventDefault === 'function') {
+        event.preventDefault();
+      }
+      this._lastTempleKeyAt = now;
+      if (gesture === 'tap' || gesture === 'back') {
+        this._lastTempleTapKeyAt = now;
+      }
+    } else if (phase === 'down') {
+      const code = String(event.code || event.key || '');
+      if (code && !/globalhook/i.test(code)) {
+        console?.debug?.('[PerseusVoyage][Temple] unhandled key:', code, event.keyCode ?? '');
+      }
+    }
+
+    let justEnteredTempTemple = false;
+    if (isTouch) {
+      if (this.canEnterTempTempleMode()) {
+        justEnteredTempTemple = this.enterTempTempleMode({
+          fromRawTouch: !gesture,
+          now,
+        });
+      } else if (this.data.tempTempleActive) {
+        this.touchTempTempleActivity();
+      }
+    }
+
+    if (!gesture) return;
+    const intent = templeIntent(event, phase, this._templeInputState, now);
+    if (!intent || intent.type === 'consume') return;
+    this.applyTempleIntent(intent, { justEnteredTempTemple, now });
+  },
+
+  onKeyDown(event) {
+    this.handleTempleKey(event, 'down');
   },
 
   onKeyUp(event) {
-    const now = Date.now();
-    const intent = templeIntent(event, 'up', this._templeInputState, now);
-    if (!intent) return;
-    this._lastTempleKeyAt = now;
-    if (event.preventDefault) event.preventDefault();
-    if (intent.type === 'consume') return;
-    this.applyTempleIntent(intent);
+    this.handleTempleKey(event, 'up');
   },
 
   executeVoiceText(text) {
+    const handled = this.runVoiceCommand(text);
+    if (handled && this.data.tempTempleActive) {
+      this.touchTempTempleActivity();
+    }
+    return handled;
+  },
+
+  runVoiceCommand(text) {
     const command = parseVoiceCommand(text, {
       screen: this.data.screen,
       activeEvent: this.data.activeEvent,
@@ -2527,10 +2847,25 @@ export default {
     </view>
 
     <view ink:if="{{showResources}}" class="resource-strip">
-      <view ink:for="{{resourceItems}}" class="resource-cell">
-        <image class="iso-icon iso-icon-sm" src="{{item.icon}}" mode="aspectFit"></image>
-        <text class="resource-key">{{item.label}}</text>
-        <text class="{{item.className}}">{{item.value}}</text>
+      <view class="resource-cell">
+        <image class="iso-icon iso-icon-sm" src="/assets/icons/iso-population.png" mode="aspectFit"></image>
+        <text class="resource-key">人口</text>
+        <text class="resource-value">{{resPopulation}}</text>
+      </view>
+      <view class="resource-cell">
+        <image class="iso-icon iso-icon-sm" src="/assets/icons/iso-energy.png" mode="aspectFit"></image>
+        <text class="resource-key">能源</text>
+        <text class="resource-value">{{resEnergy}}</text>
+      </view>
+      <view class="resource-cell">
+        <image class="iso-icon iso-icon-sm" src="/assets/icons/iso-alloy.png" mode="aspectFit"></image>
+        <text class="resource-key">合金</text>
+        <text class="resource-value">{{resAlloy}}</text>
+      </view>
+      <view class="resource-cell">
+        <image class="iso-icon iso-icon-sm" src="/assets/icons/iso-ships.png" mode="aspectFit"></image>
+        <text class="resource-key">舰船</text>
+        <text class="resource-value {{resShipsWarning ? 'warning' : ''}}">{{resShips}}</text>
       </view>
     </view>
 
@@ -2547,7 +2882,7 @@ export default {
 
       <view ink:if="{{screen == 'menu'}}" class="screen screen-fill {{transitionClass}}" style="height: {{viewportHeight}}px;">
         <view class="menu-header">
-          <text class="menu-eyebrow">本地远征存档 · {{isGazeControl ? '视线控制模式' : '镜腿操控模式'}}</text>
+          <text class="menu-eyebrow">本地远征存档 · {{isGazeControl ? '视线控制模式' : (tempTempleActive ? '临时镜腿模式' : '镜腿操控模式')}}</text>
           <view class="menu-title-row">
             <image class="iso-icon iso-icon-md" src="/assets/icons/iso-star.png" mode="aspectFit"></image>
             <text class="menu-title">英仙座远航</text>
@@ -2676,6 +3011,7 @@ export default {
           width="{{viewportWidth}}"
           height="{{viewportHeight}}"
           style="width: {{viewportWidth}}px; height: {{viewportHeight}}px;"
+          bindtap="handleBridgeConsoleTap"
         ></canvas>
       </view>
 

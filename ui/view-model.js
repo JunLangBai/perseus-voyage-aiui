@@ -241,8 +241,11 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
 
   const controlMode = resolveControlMode(state);
   const gazeFallback = Boolean(controlMode === 'gaze' && ui.gazeFallback);
-  const gazeStarting = Boolean(controlMode === 'gaze' && ui.gazeStarting && !ui.gazeActive && !gazeFallback);
-  const isGazeControl = controlMode === 'gaze' && !gazeFallback;
+  const tempTempleActive = Boolean(controlMode === 'gaze' && !gazeFallback && ui.tempTempleActive);
+  const gazeStarting = Boolean(
+    controlMode === 'gaze' && ui.gazeStarting && !ui.gazeActive && !gazeFallback && !tempTempleActive,
+  );
+  const isGazeControl = controlMode === 'gaze' && !gazeFallback && !tempTempleActive;
   const isTempleControl = !isGazeControl;
   const gazeActive = Boolean(isGazeControl && ui.gazeActive);
 
@@ -424,11 +427,13 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
   // Control Bar Text (strict mode separation)
   let controlPrefix = '镜腿';
   let controlHelp = isBridgeHub(screen)
-    ? '上下滑选面板 · 单击展开 · 双击菜单'
+    ? '上下滑选面板 · 单击展开 · 双击返回菜单'
     : screen === 'tutorial'
-      ? (tutorialIsControlSlide
-        ? '上下滑选方式 · 单击选定 · 双击跳过'
-        : '上下滑切焦 · 单击下一张 · 双击跳过')
+      ? (tutorialIndex > 0
+        ? (tutorialIsControlSlide
+          ? '上下滑选方式 · 单击选定 · 双击返回上页'
+          : '上下滑切焦 · 单击下一张 · 双击返回上页')
+        : '上下滑切焦 · 单击下一张 · 双击返回')
       : '上下滑选焦 · 单击确认 · 双击返回';
   let focusTargetLabel = focus?.target ? focus.target.label : '等待操作';
   let focusPosition = focus?.target ? `${focus.index + 1}/${focus.targets.length}` : `0/${focus?.targets?.length || 0}`;
@@ -461,6 +466,9 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
       focusTargetLabel = ui.gazeFocusLabel || '移动视线瞄准按钮或页签';
       focusPosition = focusedTargetId ? '锁定' : '待瞄';
     }
+  } else if (tempTempleActive) {
+    controlPrefix = '临镜';
+    controlHelp = '临时镜腿 · 30秒无操作回视觉专注';
   } else if (gazeFallback) {
     controlPrefix = '降级';
     controlHelp = '传感器不可用 · 上下滑选焦 · 单击确认 · 双击返回';
@@ -488,6 +496,7 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
     controlMode,
     isGazeControl,
     isTempleControl,
+    tempTempleActive,
     gazeActive,
     gazeFallback,
     gazeControlEnabled: controlMode === 'gaze',
@@ -527,6 +536,11 @@ export function buildPageViewModel(state, ui, focus, now = Date.now()) {
     menuTtsLabel: `语音播报：${TTS_MODE_LABELS[ttsMode] || '仅关键'}`,
     menuRestartLabel: ui.resetArmed ? '再次确认新远征' : '开始新远征',
     resourceItems,
+    resPopulation: String(state.resources.population),
+    resEnergy: String(state.resources.energy),
+    resAlloy: String(state.resources.alloy),
+    resShips: state.fleet.damaged > 0 ? `${available}/${state.resources.ships}` : String(available),
+    resShipsWarning: state.fleet.damaged > 0,
     claimReady: claimWindow.ready,
     autoHarvestStatus,
     colonyUpkeepEnabled: Boolean(state.settings.colonyUpkeepEnabled),

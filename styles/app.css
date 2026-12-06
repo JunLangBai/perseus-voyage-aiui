@@ -32,19 +32,15 @@
   width: 100%;
   height: 100%;
   z-index: 0;
-  pointer-events: none;
 }
 
 .cockpit-frame-img {
-  display: block;
   width: 100%;
   height: 100%;
-  pointer-events: none;
 }
 
 /* Isometric Monochrome-Green Wireframe Icons (Zero-Animation Static PNGs) */
 .iso-icon {
-  display: block;
   flex-shrink: 0;
 }
 
@@ -74,59 +70,19 @@
   left: 0;
   top: 0;
   z-index: 40;
-  pointer-events: none;
 }
 
 .gaze-canvas-hidden {
+  display: none;
   visibility: hidden;
   opacity: 0;
 }
 
-/* One-shot directional slide-in animations (zero infinite loops) */
-@keyframes slide-in-right {
-  from {
-    opacity: 0.2;
-    transform: translateX(26px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0px);
-  }
-}
-
-@keyframes slide-in-left {
-  from {
-    opacity: 0.2;
-    transform: translateX(-22px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0px);
-  }
-}
-
-.slide-in-right {
-  animation: slide-in-right 210ms cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-
-.slide-in-left {
-  animation: slide-in-left 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-
-@keyframes panel-expand-in {
-  from {
-    opacity: 0.35;
-    transform: scale(0.94);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
+/* Screen transitions intentionally avoid @keyframes transform/opacity so Ink never stalls mid-frame */
+.slide-in-right,
+.slide-in-left,
 .panel-expand-in {
-  transform-origin: center center;
-  animation: panel-expand-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  opacity: 1;
 }
 
 /* Pseudo-3D Spatial Bridge Console Canvas Container */
@@ -139,7 +95,6 @@
 }
 
 .bridge-console-canvas {
-  display: block;
   width: 100%;
   height: 100%;
 }
@@ -216,29 +171,34 @@
   background-color: var(--green-12);
 }
 
-/* Fixed 4-Column Resource Strip (height: 24px, with 14px isometric wireframe icons) */
+/* Fixed 4-Column Resource Strip (height: 24px, single-level Flexbox avoids Ink nested-Grid image expansion) */
 .resource-strip {
   position: relative;
   z-index: 4;
   width: 100%;
   height: 24px;
   flex-shrink: 0;
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr 1fr;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
   box-sizing: border-box;
   padding: 2px 0;
   border-bottom: 1px solid var(--green-24);
+  overflow: hidden;
 }
 
 .resource-cell {
-  display: grid;
-  grid-template-columns: 14px auto 1fr;
+  flex: 1;
+  width: 25%;
+  height: 100%;
+  display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 3px;
-  height: 100%;
   padding: 0 5px;
   box-sizing: border-box;
   border-left: 1px solid var(--green-24);
+  overflow: hidden;
 }
 
 .resource-cell:first-child {
@@ -246,6 +206,7 @@
 }
 
 .resource-key {
+  flex-shrink: 0;
   color: var(--green-72);
   font-size: 11px;
   font-weight: 500;
@@ -255,6 +216,7 @@
 }
 
 .resource-value {
+  flex: 1;
   color: var(--green);
   font-family: monospace;
   font-size: 12px;
@@ -262,6 +224,8 @@
   line-height: 15px;
   text-align: right;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .resource-value.warning {
@@ -545,7 +509,6 @@
 }
 
 .mail-entry-label {
-  width: 100%;
   color: var(--green);
   font-size: 14px;
   font-weight: 500;
@@ -602,7 +565,6 @@
 }
 
 .bridge-metric {
-  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -855,9 +817,7 @@
   top: 0;
   width: 100%;
   height: 100%;
-  display: block;
   z-index: 1;
-  pointer-events: none;
 }
 
 .starfield-sector-code {
@@ -866,13 +826,12 @@
   right: 0;
   top: 3px;
   z-index: 2;
-  color: var(--green-24);
+  color: var(--green-48);
   font-family: monospace;
   font-size: 9px;
   line-height: 11px;
   text-align: center;
   white-space: nowrap;
-  pointer-events: none;
 }
 
 .star-node {
@@ -966,7 +925,6 @@
 }
 
 .star-holo-icon {
-  display: block;
   width: 14px;
   height: 14px;
   flex-shrink: 0;
@@ -1149,7 +1107,8 @@
   flex-shrink: 0;
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 6px 8px;
+  row-gap: 6px;
+  column-gap: 8px;
 }
 
 .menu-actions-tail {
@@ -1187,7 +1146,6 @@
 }
 
 .tutorial-slide-img {
-  display: block;
   width: 100%;
   height: 100%;
 }
@@ -1618,7 +1576,6 @@
 }
 
 .expedition-metric {
-  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;

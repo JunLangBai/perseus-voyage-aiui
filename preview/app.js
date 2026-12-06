@@ -18,7 +18,11 @@ import {
   DOUBLE_TAP_WINDOW_MS,
   findDefaultFocusIndex,
   findFocusIndex,
+  isTempleTouchSignal,
   moveFocusIndex,
+  TEMP_TEMPLE_TIMEOUT_MS,
+  TEMP_TEMPLE_WAKE_TAP_SUPPRESS_MS,
+  templeGesture,
   templeIntent,
 } from '../interaction/temple.js';
 import {
@@ -50,6 +54,9 @@ import {
   TTS_MODE_LABELS,
 } from '../ui/view-model.js';
 import { buildFocusTargets } from '../ui/focus-targets.js';
+
+const TEMP_TEMPLE_ENTER_TOAST = '已短暂切换为镜腿模式，30秒无操作后恢复视觉专注';
+const TEMP_TEMPLE_RESTORE_TOAST = '30秒无操作，已恢复视觉专注模式';
 
 const elements = {
   wrap: document.querySelector('.preview-wrap'),
@@ -177,6 +184,7 @@ class GlassesPreview {
       gazeStarting: false,
       gazeActive: false,
       gazeFallback: false,
+      tempTempleActive: false,
       gazeFocusId: '',
       gazeFocusLabel: '',
       tutorialIndex: 0,
@@ -196,6 +204,12 @@ class GlassesPreview {
     this.templeInputState = createTempleInputState();
     this.singleTapTimer = null;
     this.singleTapToken = 0;
+    this.tempTempleTimer = null;
+    this.tempTempleToken = 0;
+    this.tempTempleWakeAt = 0;
+    this.tempTempleWakeViaRawTouch = false;
+    this.pendingRestoreGazeAfterBattle = false;
+    this.suppressGazeIdleCallback = false;
     this.toastTimer = null;
     this.battleTimer = null;
     this.bootTimer = null;
@@ -243,6 +257,8 @@ class GlassesPreview {
       },
       getTargets: () => buildGazeTargets(this.ui.screen, this.game, this.ui, this.viewport),
       onModeChange: (mode) => {
+        if (this.suppressGazeIdleCallback && mode === 'idle') return;
+        if (this.ui.tempTempleActive && mode !== 'idle') return;
         this.ui.gazeStarting = mode === 'starting';
         this.ui.gazeActive = mode === 'active';
         this.ui.gazeFallback = mode === 'fallback';
@@ -286,7 +302,106 @@ class GlassesPreview {
   }
 
   isGazeControlActive() {
-    return resolveControlMode(this.game) === 'gaze' && !this.ui.gazeFallback;
+    return resolveControlMode(this.game) === 'gaze'
+      && !this.ui.gazeFallback
+      && !this.ui.tempTempleActive;
+  }
+
+  canEnterTempTempleMode() {
+    if (this.ui.screen === 'boot' || this.ui.screen === 'battle') return false;
+    return resolveControlMode(this.game) === 'gaze'
+      && !this.ui.gazeFallback
+      && !this.ui.tempTempleActive;
+  }
+
+  clearTempTempleTimer() {
+    clearTimeout(this.tempTempleTimer);
+    this.tempTempleTimer = null;
+    this.tempTempleToken += 1;
+  }
+
+  scheduleTempTempleRestore(timeoutMs = TEMP_TEMPLE_TIMEOUT_MS) {
+    if (!this.ui.tempTempleActive) return;
+    if (resolveControlMode(this.game) !== 'gaze' || this.ui.gazeFallback) {
+      this.clearTempTempleTimer();
+      return;
+    }
+    this.clearTempTempleTimer();
+    const token = this.tempTempleToken;
+    const waitMs = Math.max(0, Number(timeoutMs) || TEMP_TEMPLE_TIMEOUT_MS);
+    this.tempTempleTimer = setTimeout(() => {
+      if (token !== this.tempTempleToken) return;
+      this.tempTempleTimer = null;
+      this.exitTempTempleMode({ reason: 'timeout' });
+    }, waitMs);
+  }
+
+  touchTempTempleActivity() {
+    if (!this.ui.tempTempleActive) return;
+    this.pendingRestoreGazeAfterBattle = false;
+    this.scheduleTempTempleRestore();
+  }
+
+  enterTempTempleMode({ fromRawTouch = false, now = Date.now() } = {}) {
+    if (!this.canEnterTempTempleMode()) return false;
+    const seededFocusId = this.ui.gazeFocusId || '';
+    this.cancelPendingTempleTap();
+    this.pendingRestoreGazeAfterBattle = false;
+    this.tempTempleWakeAt = now;
+    this.tempTempleWakeViaRawTouch = Boolean(fromRawTouch);
+
+    this.suppressGazeIdleCallback = true;
+    try {
+      this.gaze.stop();
+    } finally {
+      this.suppressGazeIdleCallback = false;
+    }
+
+    if (seededFocusId) {
+      const targets = this.getFocusTargets();
+      if (findFocusIndex(targets, seededFocusId) >= 0) {
+        this.focusTargetId = seededFocusId;
+      }
+    }
+
+    this.ui.gazeStarting = false;
+    this.ui.gazeActive = false;
+    this.ui.gazeFallback = false;
+    this.ui.gazeFocusId = '';
+    this.ui.gazeFocusLabel = '';
+    this.ui.tempTempleActive = true;
+    this.render();
+    this.syncBridgeConsoleRuntime(this.latestVm, true);
+    this.scheduleTempTempleRestore();
+    this.showToast(TEMP_TEMPLE_ENTER_TOAST, 3000);
+    return true;
+  }
+
+  exitTempTempleMode({ reason = 'timeout', silent = false } = {}) {
+    this.clearTempTempleTimer();
+    this.tempTempleWakeAt = 0;
+    this.tempTempleWakeViaRawTouch = false;
+    if (!this.ui.tempTempleActive) return false;
+
+    if (reason === 'timeout' && (this.ui.screen === 'boot' || this.ui.screen === 'battle')) {
+      this.pendingRestoreGazeAfterBattle = true;
+      return false;
+    }
+
+    this.pendingRestoreGazeAfterBattle = false;
+    this.cancelPendingTempleTap();
+    this.ui.tempTempleActive = false;
+
+    if (reason === 'timeout' && resolveControlMode(this.game) === 'gaze' && !this.ui.gazeFallback) {
+      this.syncControlModeRuntime();
+      this.render();
+      this.syncBridgeConsoleRuntime(this.latestVm, true);
+      if (!silent) {
+        this.showToast(TEMP_TEMPLE_RESTORE_TOAST, 3000);
+      }
+      return true;
+    }
+    return true;
   }
 
   initialize() {
@@ -367,12 +482,18 @@ class GlassesPreview {
     clearTimeout(this.battleTimer);
     clearTimeout(this.toastTimer);
     this.clearSingleTapTimer();
+    this.clearTempTempleTimer();
   }
 
   syncControlModeRuntime() {
     const mode = resolveControlMode(this.game);
-    if (mode === 'temple') {
-      this.gaze.stop();
+    if (mode === 'temple' || this.ui.tempTempleActive) {
+      this.suppressGazeIdleCallback = true;
+      try {
+        this.gaze.stop();
+      } finally {
+        this.suppressGazeIdleCallback = false;
+      }
       this.ui.gazeStarting = false;
       this.ui.gazeActive = false;
       this.ui.gazeFallback = false;
@@ -506,6 +627,7 @@ class GlassesPreview {
       this.syncBridgeConsoleRuntime(this.latestVm);
       return;
     }
+    if (action === 'touch') this.dispatchTempleEvent('GlobalHook');
     if (action === 'swipe-up') this.dispatchTempleEvent('SwipeUp');
     if (action === 'swipe-down') this.dispatchTempleEvent('SwipeDown');
     if (action === 'tap') this.dispatchTempleEvent('Enter');
@@ -563,6 +685,7 @@ class GlassesPreview {
       const rect = event.target.getBoundingClientRect();
       const hitSlot = this.bridgeConsole.hitTestScreenPoint(event.clientX - rect.left, event.clientY - rect.top);
       if (hitSlot) {
+        if (this.ui.tempTempleActive) this.touchTempTempleActivity();
         this.focusTargetId = hitSlot.id;
         this.bridgeConsole.setTempleFocus(hitSlot.id);
         this.activateTargetById(hitSlot.id);
@@ -572,6 +695,7 @@ class GlassesPreview {
 
     const actionEl = event.target.closest('[data-action]');
     if (!actionEl) return;
+    if (this.ui.tempTempleActive) this.touchTempTempleActivity();
     const action = actionEl.dataset.action;
     if (action === 'continue') this.continueFromMenu();
     if (action === 'toggle-control') this.toggleControlMode();
@@ -613,33 +737,59 @@ class GlassesPreview {
   }
 
   dispatchTempleEvent(code) {
+    if (this.ui.screen === 'boot' || this.ui.screen === 'battle') return;
     const now = Date.now();
-    const intent = templeIntent({ code }, 'down', this.templeInputState, now);
-    if (!intent || intent.type === 'consume') return;
-    if (this.isGazeControlActive()) {
-      if (intent.type === 'back') {
-        this.goBack();
-      } else {
-        this.showToast('当前为视线控制模式：请移动视线瞄准目标停留确认。');
+    const eventObj = { code };
+    const isTouch = isTempleTouchSignal(eventObj);
+    const gesture = templeGesture(eventObj);
+
+    let justEnteredTempTemple = false;
+    if (isTouch) {
+      if (this.canEnterTempTempleMode()) {
+        justEnteredTempTemple = this.enterTempTempleMode({
+          fromRawTouch: !gesture,
+          now,
+        });
+      } else if (this.ui.tempTempleActive) {
+        this.touchTempTempleActivity();
       }
-      return;
     }
+
+    if (!gesture) return;
+    const intent = templeIntent(eventObj, 'down', this.templeInputState, now);
+    if (!intent || intent.type === 'consume') return;
+    const isBack = intent.type === 'back' || (intent.type === 'tap' && intent.sequence === 'double');
     if (intent.type === 'previous') {
+      this.tempTempleWakeViaRawTouch = false;
       this.cancelPendingTempleTap();
       this.moveFocus(-1);
       return;
     }
     if (intent.type === 'next') {
+      this.tempTempleWakeViaRawTouch = false;
       this.cancelPendingTempleTap();
       this.moveFocus(1);
       return;
     }
-    if (intent.type === 'back' || (intent.type === 'tap' && intent.sequence === 'double')) {
+    if (isBack) {
+      this.tempTempleWakeViaRawTouch = false;
       this.cancelPendingTempleTap();
-      this.goBack();
+      this.goBack({ fromTempleBack: true, suppressMenuToast: justEnteredTempTemple });
       return;
     }
     if (intent.type === 'tap' && intent.sequence === 'single') {
+      if (justEnteredTempTemple) {
+        return;
+      }
+      if (
+        this.tempTempleWakeViaRawTouch
+        && this.tempTempleWakeAt
+        && now - this.tempTempleWakeAt <= TEMP_TEMPLE_WAKE_TAP_SUPPRESS_MS
+      ) {
+        this.tempTempleWakeViaRawTouch = false;
+        return;
+      }
+      this.tempTempleWakeViaRawTouch = false;
       this.scheduleSingleTap();
     }
   }
@@ -785,7 +935,7 @@ class GlassesPreview {
     focus.target.run();
   }
 
-  showToast(text) {
+  showToast(text, durationMs = 2400) {
     clearTimeout(this.toastTimer);
     this.ui.toastText = text;
     this.ui.toastVisible = true;
@@ -796,6 +946,7 @@ class GlassesPreview {
       elements.toast.hidden = true;
       this.render();
     }
+    const delay = Math.max(800, Number(durationMs) || 2400);
     this.toastTimer = setTimeout(() => {
       this.ui.toastVisible = false;
       elements.toast.hidden = true;
@@ -803,7 +954,7 @@ class GlassesPreview {
       if (this.ui.screen !== 'boot' && this.ui.screen !== 'battle') {
         this.render();
       }
-    }, 2400);
+    }, delay);
   }
 
   persist() {
@@ -1028,6 +1179,11 @@ class GlassesPreview {
 
   selectControlMode(rawMode) {
     this.cancelPendingTempleTap();
+    this.clearTempTempleTimer();
+    this.tempTempleWakeAt = 0;
+    this.tempTempleWakeViaRawTouch = false;
+    this.pendingRestoreGazeAfterBattle = false;
+    this.ui.tempTempleActive = false;
     const targetMode = rawMode === 'gaze' || rawMode === 'spatial' ? 'gaze' : 'temple';
     const prevMode = resolveControlMode(this.game);
     const onControlSlide = this.ui.screen === 'tutorial'
@@ -1218,6 +1374,9 @@ class GlassesPreview {
       this.resumeScreen = 'bridge-center';
       this.setScreen('result', 'forward');
       this.tts.speakImmediate(0, formatBattleResultTts(result, Boolean(this.game.completedAt)));
+      if (this.pendingRestoreGazeAfterBattle && this.ui.tempTempleActive) {
+        this.exitTempTempleMode({ reason: 'timeout' });
+      }
     }, 3600);
   }
 
@@ -1299,6 +1458,9 @@ class GlassesPreview {
       this.resumeScreen = 'bridge-center';
       this.setScreen('result', 'forward');
       this.tts.speakImmediate(0, formatBattleResultTts(result, Boolean(this.game.completedAt)));
+      if (this.pendingRestoreGazeAfterBattle && this.ui.tempTempleActive) {
+        this.exitTempTempleMode({ reason: 'timeout' });
+      }
     }, 4200);
   }
 
@@ -1443,6 +1605,11 @@ class GlassesPreview {
       this.showToast('再次确认：将清空当前存档。');
       return;
     }
+    this.clearTempTempleTimer();
+    this.tempTempleWakeAt = 0;
+    this.tempTempleWakeViaRawTouch = false;
+    this.pendingRestoreGazeAfterBattle = false;
+    this.ui.tempTempleActive = false;
     Game.resetSavedState(this.storage);
     this.game = Game.setTutorialCompleted(Game.createDefaultState(Date.now()), true);
     this.ui.selectedResult = null;
@@ -1458,12 +1625,25 @@ class GlassesPreview {
     this.showToast('浏览器预览模式不支持直接退出窗口。');
   }
 
-  goBack() {
+  goBack(options = {}) {
     const screen = this.ui.screen;
-    if (screen === 'boot' || screen === 'menu' || screen === 'battle') return;
+    if (screen === 'boot' || screen === 'battle') return;
+    if (screen === 'menu') {
+      if (options && options.fromTempleBack && !options.suppressMenuToast) {
+        this.showToast('已在主菜单，如需退出请选择「退出游戏」。');
+      }
+      return;
+    }
     this.tts.stopLongPlayback();
     if (screen === 'tutorial') {
-      this.skipTutorial();
+      const current = Math.max(0, Math.min(TUTORIAL_SLIDES.length - 1, Number(this.ui.tutorialIndex) || 0));
+      if (current > 0) {
+        this.prevTutorialSlide();
+      } else if (this.ui.tutorialFromMenu) {
+        this.finishTutorial(true);
+      } else {
+        this.skipTutorial();
+      }
       return;
     }
     if (screen === 'voice-commands') {
@@ -1511,6 +1691,14 @@ class GlassesPreview {
   }
 
   executeVoiceCommand(text) {
+    const handled = this.runVoiceCommand(text);
+    if (handled && this.ui.tempTempleActive) {
+      this.touchTempTempleActivity();
+    }
+    return handled;
+  }
+
+  runVoiceCommand(text) {
     const cmd = parseVoiceCommand(text, {
       screen: this.ui.screen,
       activeEvent: this.game.pendingEvents.find((item) => item.id === this.ui.activeEventId) || null,
@@ -1581,10 +1769,12 @@ class GlassesPreview {
 
     if (elements.sensorBadge) {
       elements.sensorBadge.textContent = vm.isGazeControl
-        ? (vm.isBridgeHub ? '视线控制模式（环视星轨舰桥 · 停留展开）' : '视线控制模式（面板已固定 · 停留确认）')
-        : vm.gazeFallback
-          ? '传感器失效降级（镜腿接管）'
-          : '镜腿操控模式（传感器已关闭）';
+        ? (vm.isBridgeHub ? '视觉专注模式（环视星轨舰桥 · 停留展开）' : '视觉专注模式（面板已固定 · 停留确认）')
+        : vm.tempTempleActive
+          ? '临时镜腿操控（30秒无操作恢复视觉专注）'
+          : vm.gazeFallback
+            ? '传感器失效降级（镜腿接管）'
+            : '镜腿操控模式（传感器已关闭）';
     }
     if (elements.simModeBtn) {
       elements.simModeBtn.textContent = vm.controlMode === 'gaze' ? '切换为镜腿操控' : '切换为视线控制';
@@ -1892,7 +2082,7 @@ class GlassesPreview {
       elements.viewport.innerHTML = `
         <div class="screen screen-fill ${animClass}" style="height: ${vm.viewportHeight}px;">
           <div class="menu-header">
-            <span class="menu-eyebrow">本地远征存档 · ${vm.isGazeControl ? '视线控制模式' : '镜腿操控模式'}</span>
+            <span class="menu-eyebrow">本地远征存档 · ${vm.isGazeControl ? '视线控制模式' : (vm.tempTempleActive ? '临时镜腿模式' : '镜腿操控模式')}</span>
             <div class="menu-title-row">
               <img class="iso-icon iso-icon-md" src="/assets/icons/iso-star.png" alt="" />
               <span class="menu-title">英仙座远航</span>

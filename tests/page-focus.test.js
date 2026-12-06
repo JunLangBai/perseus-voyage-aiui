@@ -4,7 +4,11 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as Game from '../game/engine.js';
-import { createTempleInputState, DOUBLE_TAP_WINDOW_MS } from '../interaction/temple.js';
+import {
+  createTempleInputState,
+  DOUBLE_TAP_WINDOW_MS,
+  TEMP_TEMPLE_TIMEOUT_MS,
+} from '../interaction/temple.js';
 import { buildPageViewModel } from '../ui/view-model.js';
 
 const projectRoot = path.resolve(import.meta.dirname, '..');
@@ -277,7 +281,7 @@ test('STRICT MODE SEPARATION: temple mode never starts sensors, switches bridge 
   }
 });
 
-test('STRICT MODE SEPARATION: active gaze mode blocks temple swipes/taps and completes full bridge + starfield navigation purely via gaze dwell confirm', () => {
+test('GAZE NAVIGATION: active gaze mode completes full bridge + starfield navigation purely via gaze dwell confirm and cleans up sensors on hide', () => {
   const previousOrientation = globalThis.AbsoluteOrientationSensor;
   const previousWx = globalThis.wx;
   const sensors = [];
@@ -305,16 +309,6 @@ test('STRICT MODE SEPARATION: active gaze mode blocks temple swipes/taps and com
     assert.equal(page.data.isGazeControl, true);
     assert.equal(page.data.showGazeCanvas, true);
     assert.equal(page.data.controlPrefix, '视线');
-
-    // Temple swipe up/down and Enter must NOT move focus or trigger actions while gaze is active
-    const beforeScreen = page.data.screen;
-    const keyEvent = (code) => ({ code, preventDefault() {} });
-    page.onKeyDown(keyEvent('ArrowDown'));
-    page.onKeyUp(keyEvent('ArrowDown'));
-    page.onKeyDown(keyEvent('Enter'));
-    page.onKeyUp(keyEvent('Enter'));
-    assert.equal(page.data.screen, beforeScreen);
-    assert.equal(page._singleTapTimer, null);
 
     // Pure gaze dwell on "返回控制台" returns to 3-panel pseudo-3D console (hiding 2D gazeCanvas so only bridgeConsoleCanvas renders)
     page.handleGazeConfirm('bridge-back-console');
@@ -1082,11 +1076,338 @@ test('onVoiceWakeup intercepts Rokid wake words to start listening and temple mo
   assert.equal(page._voiceListen.listening, true);
   page.onKeyUp(keyEvent('Enter'));
 
-  // A second temple tap within 360ms still acts as double-tap back and aborts active listening cleanly
+  // A second temple tap within DOUBLE_TAP_WINDOW_MS still acts as double-tap back and aborts active listening cleanly
   page.onKeyDown(keyEvent('Enter'));
   assert.equal(abortCalls, 2);
   assert.equal(page._voiceListen.listening, false);
   assert.equal(page.data.screen, 'bridge-hub');
   page.stopBridgeConsole();
+});
+
+test('double-tap temple and all back key variants preventDefault strictly on onKeyUp (never onKeyDown), act as back button, and never exit the app', () => {
+  const page = createPage('planet', 'temple');
+  page._game = Game.startGame(page._game, 'tide-3', Date.now()).state;
+  page.data.selectedPlanetId = 'tide-3';
+  page.persist = () => true;
+  const toasts = [];
+  page.showToast = (msg) => toasts.push(msg);
+
+  let windowCloseCalls = 0;
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    close() {
+      windowCloseCalls += 1;
+    },
+  };
+
+  const makeKey = (props) => ({
+    ...props,
+    prevented: false,
+    preventDefault() {
+      this.prevented = true;
+    },
+  });
+
+  try {
+    // 1. planet -> Backspace (down + up) -> starfield; per AIUI events.md only onKeyUp calls preventDefault()
+    const bsDown = makeKey({ code: 'Backspace', key: 'Backspace' });
+    const bsUp = makeKey({ code: 'Backspace', key: 'Backspace' });
+    page.onKeyDown(bsDown);
+    page.onKeyUp(bsUp);
+    assert.equal(bsDown.prevented, false, 'onKeyDown must not call preventDefault');
+    assert.equal(bsUp.prevented, true, 'onKeyUp Backspace MUST call preventDefault to stop host app exit');
+    assert.equal(page.data.screen, 'starfield');
+    assert.equal(windowCloseCalls, 0);
+
+    // 2. starfield -> GlobalHook.Backspace (up-only) -> bridge-center
+    page._templeInputState = createTempleInputState();
+    const ghBackUp = makeKey({ code: 'GlobalHook.Backspace' });
+    page.onKeyUp(ghBackUp);
+    assert.equal(ghBackUp.prevented, true);
+    assert.equal(page.data.screen, 'bridge-center');
+
+    // 3. bridge-center -> GoBack -> bridge-hub
+    page._templeInputState = createTempleInputState();
+    const goBackUp = makeKey({ code: 'GoBack' });
+    page.onKeyUp(goBackUp);
+    assert.equal(goBackUp.prevented, true);
+    assert.equal(page.data.screen, 'bridge-hub');
+
+    // 4. bridge-hub -> keyCode 4 (Android KEYCODE_BACK) -> menu
+    page._templeInputState = createTempleInputState();
+    const androidBackUp = makeKey({ keyCode: 4 });
+    page.onKeyUp(androidBackUp);
+    assert.equal(androidBackUp.prevented, true);
+    assert.equal(page.data.screen, 'menu');
+
+    // 5. On menu: Backspace calls preventDefault on onKeyUp only, stays on menu, shows exit guidance toast
+    page._templeInputState = createTempleInputState();
+    const menuDown = makeKey({ code: 'Backspace' });
+    const menuUp = makeKey({ code: 'Backspace' });
+    page.onKeyDown(menuDown);
+    page.onKeyUp(menuUp);
+    assert.equal(menuDown.prevented, false);
+    assert.equal(menuUp.prevented, true);
+    assert.equal(page.data.screen, 'menu');
+    assert.equal(windowCloseCalls, 0);
+    assert.ok(toasts.some((msg) => /退出游戏/.test(msg)));
+
+    // 6. On tutorial slide 2: double-tap returns to slide 1; on slide 1 from menu: returns to menu
+    page.openTutorial({ fromMenu: true });
+    page.nextTutorialSlide();
+    assert.equal(page.data.tutorialIndex, 1);
+    page._templeInputState = createTempleInputState();
+    const tutBack1 = makeKey({ code: 'Backspace' });
+    page.onKeyUp(tutBack1);
+    assert.equal(tutBack1.prevented, true);
+    assert.equal(page.data.screen, 'tutorial');
+    assert.equal(page.data.tutorialIndex, 0);
+    page._templeInputState = createTempleInputState();
+    const tutBack0 = makeKey({ code: 'Backspace' });
+    page.onKeyUp(tutBack0);
+    assert.equal(tutBack0.prevented, true);
+    assert.equal(page.data.screen, 'menu');
+    assert.equal(windowCloseCalls, 0);
+    page.stopBridgeConsole();
+  } finally {
+    globalThis.window = previousWindow;
+  }
+});
+
+test('temple horizontal swipes work, preventDefault runs on onKeyUp only, warm-up gaze allows temple, and bridge-hub bindtap fallback works', () => {
+  const page = createPage('opening', 'temple');
+  page.persist = () => true;
+  const toasts = [];
+  page.showToast = (msg) => toasts.push(msg);
+
+  const keyEv = (props) => ({
+    ...props,
+    prevented: false,
+    preventDefault() {
+      this.prevented = true;
+    },
+  });
+
+  // Horizontal swipe (ArrowRight / ArrowLeft) moves focus just like ArrowDown / ArrowUp
+  assert.equal(page._focusTargetId, 'opening-tide-3');
+  const rightDown = keyEv({ code: 'ArrowRight' });
+  const rightUp = keyEv({ code: 'ArrowRight' });
+  page.onKeyDown(rightDown);
+  page.onKeyUp(rightUp);
+  assert.equal(rightDown.prevented, false);
+  assert.equal(rightUp.prevented, true);
+  assert.equal(page._focusTargetId, 'opening-red-sand-9');
+
+  // Native bindtap right after a directional swipe is NOT suppressed
+  assert.equal(page.shouldIgnoreNativeTap({ type: 'tap' }), false);
+
+  // Bridge-hub canvas native bindtap activates focused station when no Enter key preceded it
+  page._game = Game.startGame(page._game, 'tide-3', Date.now()).state;
+  page.goBridgeConsole();
+  try {
+    page._lastTempleTapKeyAt = 0;
+    page._lastActionExecutedAt = 0;
+    assert.equal(page.data.screen, 'bridge-hub');
+    assert.equal(page._focusTargetId, 'bridge-hub-center');
+    page.handleBridgeConsoleTap({ type: 'tap' });
+    assert.equal(page.data.screen, 'bridge-center');
+    assert.equal(page.data.resPopulation, String(page._game.resources.population));
+    assert.equal(page.data.resShips, String(Game.getAvailableShips(page._game)));
+  } finally {
+    page.stopBridgeConsole();
+  }
+
+  // Duplicate ArrowRight / ArrowDown within coalesce window moves focus strictly ONCE
+  page.data.screen = 'opening';
+  page._focusContextKey = '';
+  page._focusTargetId = 'opening-tide-3';
+  page._templeInputState = createTempleInputState();
+  page.onKeyDown(keyEv({ code: 'ArrowDown' }));
+  page.onKeyUp(keyEv({ code: 'ArrowDown' }));
+  page.onKeyDown(keyEv({ code: 'ArrowDown' }));
+  page.onKeyUp(keyEv({ code: 'ArrowDown' }));
+  assert.equal(page._focusTargetId, 'opening-red-sand-9', 'duplicate single-swipe signal must only move focus once');
+
+  // In Gaze Mode during sensor warm-up (!gazeActive), temple swipes work and switch into temporary temple mode
+  const warmupPage = createPage('opening', 'gaze');
+  warmupPage.showToast = () => {};
+  warmupPage.data.gazeStarting = true;
+  warmupPage.data.gazeActive = false;
+  warmupPage.data.gazeFallback = false;
+  assert.equal(warmupPage._focusTargetId, 'opening-tide-3');
+  warmupPage.onKeyDown(keyEv({ code: 'ArrowDown' }));
+  warmupPage.onKeyUp(keyEv({ code: 'ArrowDown' }));
+  assert.equal(warmupPage._focusTargetId, 'opening-red-sand-9');
+  assert.equal(warmupPage.data.tempTempleActive, true);
+  warmupPage.clearTempTempleTimer();
+
+  // In active Gaze Mode: touching temple with ArrowDown switches to temporary temple mode, moves focus, prompts user,
+  // and double-tap Enter still returns to menu cleanly
+  const gazePage = createPage('opening', 'gaze');
+  const gazeToasts = [];
+  gazePage.showToast = (msg) => gazeToasts.push(msg);
+  gazePage.data.gazeActive = true;
+  gazePage.data.gazeFallback = false;
+
+  const gazeSwipeDown = keyEv({ code: 'ArrowDown' });
+  const gazeSwipeUp = keyEv({ code: 'ArrowDown' });
+  gazePage.onKeyDown(gazeSwipeDown);
+  gazePage.onKeyUp(gazeSwipeUp);
+  assert.equal(gazeSwipeDown.prevented, false);
+  assert.equal(gazeSwipeUp.prevented, true);
+  assert.equal(gazePage.data.screen, 'opening');
+  assert.equal(gazePage.data.tempTempleActive, true);
+  assert.equal(gazePage.data.isGazeControl, false);
+  assert.equal(gazePage.data.isTempleControl, true);
+  assert.equal(gazePage._focusTargetId, 'opening-red-sand-9');
+  assert.ok(gazeToasts.some((msg) => /短暂切换.*镜腿/.test(msg)));
+
+  // Two Enter taps within window return to menu
+  gazePage.onKeyDown(keyEv({ code: 'Enter' }));
+  gazePage.onKeyUp(keyEv({ code: 'Enter' }));
+  gazePage.onKeyDown(keyEv({ code: 'Enter' }));
+  gazePage.onKeyUp(keyEv({ code: 'Enter' }));
+  assert.equal(gazePage.data.screen, 'menu');
+  gazePage.clearTempTempleTimer();
+});
+
+test('gaze mode temporarily switches to temple on temple touch (GlobalHook/tap/swipe), prompts every switch, resets 30s idle timer on activity, and auto-restores visual focus mode', () => {
+  const previousOrientation = globalThis.AbsoluteOrientationSensor;
+  const previousWx = globalThis.wx;
+  const previousSetTimeout = globalThis.setTimeout;
+  const previousClearTimeout = globalThis.clearTimeout;
+  const sensors = [];
+  const scheduledTimers = [];
+  let nextTimerId = 1;
+
+  globalThis.AbsoluteOrientationSensor = class extends FakeOrientationSensor {
+    constructor(opts) {
+      super(opts);
+      sensors.push(this);
+    }
+  };
+  globalThis.wx = {
+    createCanvasContext: () => createFakeCanvasContext(),
+  };
+  globalThis.setTimeout = (callback, delay) => {
+    const entry = { id: nextTimerId++, callback, delay, cleared: false };
+    scheduledTimers.push(entry);
+    return entry.id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const match = scheduledTimers.find((item) => item.id === id);
+    if (match) match.cleared = true;
+  };
+
+  const keyEv = (code) => ({ code, preventDefault() {} });
+  const latestTempTimer = () => [...scheduledTimers]
+    .reverse()
+    .find((item) => !item.cleared && item.delay === TEMP_TEMPLE_TIMEOUT_MS);
+
+  try {
+    const page = createPage('bridge-left', 'gaze');
+    page._game = Game.startGame(page._game, 'tide-3', Date.now()).state;
+    page.persist = () => true;
+    const toasts = [];
+    page.showToast = (msg) => toasts.push(msg);
+    page.renderAll();
+
+    assert.equal(page.syncControlModeRuntime(), true);
+    assert.equal(sensors.length, 1);
+    sensors[0].emit('reading');
+    assert.equal(page.data.isGazeControl, true);
+    assert.equal(page.data.showGazeCanvas, true);
+    assert.equal(page.data.tempTempleActive, false);
+
+    // 1. Raw temple touch (GlobalHook) while in gaze mode immediately enters temporary temple mode & prompts user
+    page.data.gazeFocusId = 'bridge-back-console';
+    page.onKeyDown(keyEv('GlobalHook'));
+    page.onKeyUp(keyEv('GlobalHook'));
+    assert.equal(page.data.tempTempleActive, true);
+    assert.equal(page.data.isGazeControl, false);
+    assert.equal(page.data.isTempleControl, true);
+    assert.equal(page.data.showGazeCanvas, false);
+    assert.equal(page.data.controlPrefix, '临镜');
+    assert.equal(page._focusTargetId, 'bridge-back-console', 'temporary temple focus should seed from current gaze focus');
+    assert.equal(page._game.settings.controlMode, 'gaze', 'temporary switch must preserve persisted gaze mode setting');
+    assert.equal(sensors[0].stopped, 1, 'entering temporary temple mode must stop gaze sensor');
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0], /短暂切换/);
+    assert.match(toasts[0], /30秒/);
+
+    // Trailing Enter from the same GlobalHook touch (within wake suppression window) must NOT accidentally activate the button
+    page.onKeyDown(keyEv('Enter'));
+    page.onKeyUp(keyEv('Enter'));
+    assert.equal(page.data.screen, 'bridge-left');
+    assert.equal(page._singleTapTimer, null);
+
+    // Subsequent temple swipe moves focus and resets the 30s inactivity timer without spamming the switch toast
+    const timerBeforeSwipe = latestTempTimer();
+    assert.ok(timerBeforeSwipe, '30s restore timer must be armed');
+    page.onKeyDown(keyEv('ArrowDown'));
+    page.onKeyUp(keyEv('ArrowDown'));
+    assert.equal(page._focusTargetId, 'bridge-left-mail');
+    assert.equal(timerBeforeSwipe.cleared, true, 'temple activity must reset the previous 30s timer');
+    const timerAfterSwipe = latestTempTimer();
+    assert.ok(timerAfterSwipe && timerAfterSwipe.id !== timerBeforeSwipe.id);
+    assert.equal(toasts.length, 1, 'activity inside temporary temple mode must not spam switch toast');
+
+    // 2. When 30s of inactivity expires, visual focus mode is automatically restored and user is notified
+    timerAfterSwipe.callback();
+    assert.equal(page.data.tempTempleActive, false);
+    assert.equal(page.data.isGazeControl, true);
+    assert.equal(page.data.showGazeCanvas, true);
+    assert.equal(sensors.length, 2, 'restoring visual focus mode must restart gaze sensor');
+    sensors[1].emit('reading');
+    assert.equal(page.data.gazeActive, true);
+    assert.equal(toasts.length, 2);
+    assert.match(toasts[1], /恢复视觉专注/);
+
+    // 3. Touching the temple a SECOND time after restoration switches temporarily again and prompts AGAIN
+    page.onKeyDown(keyEv('Enter'));
+    page.onKeyUp(keyEv('Enter'));
+    assert.equal(page.data.tempTempleActive, true);
+    assert.equal(page.data.isGazeControl, false);
+    assert.equal(page._singleTapTimer, null, 'waking single tap must switch mode safely without blind confirmation');
+    assert.equal(toasts.length, 3, 'every temporary switch must prompt the user');
+    assert.match(toasts[2], /短暂切换/);
+
+    // 4. If 30s timer expires during a non-skippable battle cutscene, restoration defers cleanly until openResult()
+    const timerBeforeBattle = latestTempTimer();
+    assert.ok(timerBeforeBattle);
+    page.data.screen = 'battle';
+    timerBeforeBattle.callback();
+    assert.equal(page.data.tempTempleActive, true, 'battle cutscene must not be interrupted mid-playback');
+    assert.equal(page._pendingRestoreGazeAfterBattle, true);
+    page._selectedResult = null;
+    page.openResult();
+    assert.equal(page.data.screen, 'result');
+    assert.equal(page.data.tempTempleActive, false, 'leaving battle into result must apply deferred visual focus restore');
+    assert.equal(page.data.isGazeControl, true);
+    assert.equal(sensors.length, 3);
+    sensors[2].emit('reading');
+    assert.equal(toasts.length, 4);
+    assert.match(toasts[3], /恢复视觉专注/);
+
+    // 5. Explicit switch to permanent temple mode cancels 30s timer cleanly
+    page.onKeyDown(keyEv('GlobalHook'));
+    assert.equal(page.data.tempTempleActive, true);
+    assert.equal(toasts.length, 5);
+    const activeTimer = latestTempTimer();
+    assert.ok(activeTimer);
+    page.applyControlMode('temple');
+    assert.equal(activeTimer.cleared, true);
+    assert.equal(page.data.tempTempleActive, false);
+    assert.equal(page._game.settings.controlMode, 'temple');
+
+    // Clean teardown
+    page.stopClock = () => {};
+    page.onHide();
+  } finally {
+    globalThis.AbsoluteOrientationSensor = previousOrientation;
+    globalThis.wx = previousWx;
+    globalThis.setTimeout = previousSetTimeout;
+    globalThis.clearTimeout = previousClearTimeout;
+  }
 });
 
